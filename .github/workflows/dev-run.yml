@@ -153,5 +153,6 @@ jobs:
         run: |
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
           python3 entry/tools/pack_result.py "$run" "$CAP" run.log 2> /dev/null
+          grep -hoE "^FORM [A-Za-z_]+ (no )?tools$" mock.log 2> /dev/null | sort | uniq -c || true
           echo "peak MB: memory, swap, disk"
           awk '{for(i=1;i<=3;i++) if($i>m[i]) m[i]=$i} END{print m[1], m[2], m[3]}' "$RUNNER_TEMP/use.txt" 2>/dev/null || true
