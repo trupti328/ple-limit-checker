@@ -62,7 +62,7 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.model == 'pretend' && 6 || 1 }}
+      max-parallel: ${{ inputs.model == 'pretend' && 15 || 1 }}
       matrix:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     steps:
@@ -124,6 +124,8 @@ jobs:
           test -n "$HF_TOKEN" || { echo "::error::the HF_TOKEN secret is not set"; exit 1; }
           export MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key")
           export JUDGE_MODEL=gemini-helium
+          # the pretend model cannot grade, so trying again would only take time
+          [ "$CONFIG" != pretend_proxy.yaml ] || sed -i 's/^REGRADE_PASSES = 3$/REGRADE_PASSES = 0/' eval/run.py
           (while sleep 5; do echo "$(free -m | awk '/Mem/{print $3} /Swap/{print $3}' | paste -sd' ') $(df -m --output=used / | tail -n 1)"; done > "$RUNNER_TEMP/use.txt") &
           # it also ends with an error when a run leaves nothing to hand in, so the score decides
           uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
