@@ -120,6 +120,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           TASK: ${{ matrix.task }}
+          SPEND_LOG: ${{ runner.temp }}/spend.jsonl
         run: |
           test -n "$HF_TOKEN" || { echo "::error::the HF_TOKEN secret is not set"; exit 1; }
           export MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key")
@@ -128,7 +129,9 @@ jobs:
           [ "$CONFIG" != pretend_proxy.yaml ] || sed -i 's/^REGRADE_PASSES = 3$/REGRADE_PASSES = 0/' eval/run.py
           (while sleep 5; do echo "$(free -m | awk '/Mem/{print $3} /Swap/{print $3}' | paste -sd' ') $(df -m --output=used / | tail -n 1)"; done > "$RUNNER_TEMP/use.txt") &
           # it also ends with an error when a run leaves nothing to hand in, so the score decides
-          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
+          python3 ../entry/tools/trace.py runs "$SPEND_LOG" 2> /dev/null &
+          limit=(); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 600)  # a free run that takes longer is stuck
+          "${limit[@]}" uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
           ls runs/*/results.json > /dev/null 2>&1 || { echo "::error::the run ended without a result; the log stays on the runner"; exit 1; }
       - name: Test what would be handed in
         # Builds the contest's artifacts/ folder in a copy of the entry, and checks it. Nothing is published here.
