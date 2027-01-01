@@ -1,8 +1,9 @@
 name: Practice tasks
 # Runs chosen practice tasks. "pretend" costs nothing and only proves that a task starts and is scored here;
 # "gemini-helium" spends the Gemini key's prepaid credit.
-# This page and its downloads are public, and the contest's practice data must not be. So every step that
-# touches a task writes to a file, and only scores.json leaves the runner unlocked (tools/pack_result.py).
+# This page is public, and the contest's practice data must not be. So every step that touches a task writes to
+# a file that is deleted with the runner. Only scores and counters are printed (tools/pack_result.py), and there
+# is nothing to download. Paid runs go one at a time and stop before the agreed total (tools/ledger.py).
 on:
   workflow_dispatch:
     inputs:
@@ -22,9 +23,10 @@ on:
         default: "1"
       max_usd:
         description: Most that one task may spend, in dollars
-        default: "4"
+        default: "3"
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: practice
   cancel-in-progress: false
@@ -35,18 +37,32 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tasks: ${{ steps.list.outputs.tasks }}
+      count: ${{ steps.list.outputs.count }}
     steps:
       - id: list
         env:
           TASKS: ${{ inputs.tasks }}
-        run: python3 -c "import json,os,re;print('tasks='+json.dumps([t for t in re.split(r'[,\s]+',os.environ['TASKS']) if re.fullmatch(r'[a-z0-9-]+',t)]))" >> "$GITHUB_OUTPUT"
+        run: python3 -c "import json,os,re;t=[t for t in re.split(r'[,\s]+',os.environ['TASKS']) if re.fullmatch(r'[a-z0-9-]+',t)];print('tasks='+json.dumps(t));print('count=%d'%len(t))" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: inputs.model != 'pretend'
+        with: {persist-credentials: false}
+      - name: Stop if this run could pass the agreed total
+        if: inputs.model != 'pretend'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COUNT: ${{ steps.list.outputs.count }}
+          MAX_USD: ${{ inputs.max_usd }}
+        run: |
+          [[ "$MAX_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+          python3 tools/ledger.py "$COUNT" "$MAX_USD"
   task:
     needs: plan
+    name: ${{ matrix.task }} ${{ inputs.model == 'pretend' && 'free' || format('paid {0}', inputs.max_usd) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: ${{ inputs.model == 'pretend' && 6 || 1 }}
       matrix:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     steps:
@@ -88,7 +104,7 @@ jobs:
           uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
             --config proxy/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
           for _ in $(seq 90); do curl -sf http://localhost:4000/health/liveliness > /dev/null && exit 0; sleep 2; done
-          echo "::error::the model proxy did not start; see the locked result"; exit 1
+          echo "::error::the model proxy did not start; the log stays on the runner"; exit 1
       - name: Start the pretend model
         if: inputs.model == 'pretend'
         run: |
@@ -106,26 +122,13 @@ jobs:
           export JUDGE_MODEL=gemini-helium
           (while sleep 5; do echo "$(free -m | awk '/Mem/{print $3} /Swap/{print $3}' | paste -sd' ') $(df -m --output=used / | tail -n 1)"; done > "$RUNNER_TEMP/use.txt") &
           uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export \
-            > ../run.log 2>&1 || { echo "::error::the run ended with an error; see the locked result"; exit 1; }
-      - name: Keep the score public and lock the rest
+            > ../run.log 2>&1 || { echo "::error::the run ended with an error; the log stays on the runner"; exit 1; }
+      - name: Show the score and the counters
         if: always()
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          CAP: ${{ inputs.model == 'pretend' && '0' || inputs.max_usd }}
         run: |
-          export MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key" 2>/dev/null)
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
-          python3 entry/tools/pack_result.py "$run" result run.log proxy.log 2> /dev/null
+          python3 entry/tools/pack_result.py "$run" "$CAP" run.log proxy.log 2> /dev/null
           echo "peak MB: memory, swap, disk"
           awk '{for(i=1;i<=3;i++) if($i>m[i]) m[i]=$i} END{print m[1], m[2], m[3]}' "$RUNNER_TEMP/use.txt" 2>/dev/null || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: result-${{ matrix.task }}-${{ github.run_id }}
-          # named one by one, so nothing else can slip in
-          path: |
-            result/scores.json
-            result/full.tar.gz.enc
-            result/full.key.enc
-          if-no-files-found: warn
-          retention-days: 7

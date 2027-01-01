@@ -6,7 +6,9 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   REASONING_EFFORT: "high"
-  COMPACT_AT_TOKENS: "130000"
+  COMPACT_AT_TOKENS: "90000"
   MAX_OUTPUT_TOKENS: "48000"
   LIMITS: "1"
-  MAX_TASK_USD: "4"
+  MAX_TASK_USD: "3"
+  ROUTINE_EFFORT: "medium"
+  READER_SHARE: "0.2"

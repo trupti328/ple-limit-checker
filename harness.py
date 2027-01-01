@@ -38,9 +38,15 @@ def _int(name: str, default: int) -> int:
 
 MAX_GATE_ROUNDS = _int("MAX_GATE_ROUNDS", 4)  # times the work is sent back at the end
 READER_TURNS = _int("READER_TURNS", 24)  # model calls the independent reader may make
+READER_SHARE = float(os.environ.get("READER_SHARE") or 0.2)  # most of the task's money it may use
+# Thinking is the largest cost. Full effort goes to the plan and to fixing what failed, the routine one to the rest.
+ROUTINE_EFFORT = os.environ.get("ROUTINE_EFFORT") or "medium"
+PLAN_TURNS = _int("PLAN_TURNS", 14)  # first model calls, at full effort
+FIX_TURNS = _int("FIX_TURNS", 6)  # model calls at full effort after work is sent back
+RESULT_CHARS = _int("RESULT_CHARS", 16_000)  # the part of a tool result the model is shown; the rest stays in a file
 READER = os.environ.get("READER", "1") != "0"
 LIMITS = os.environ.get("LIMITS", "1") != "0"  # 0 turns the limit list off, for comparison runs
-MAX_TASK_USD = float(os.environ.get("MAX_TASK_USD") or 8)
+MAX_TASK_USD = float(os.environ.get("MAX_TASK_USD") or 4)
 # dollars per million tokens: input, output, cached input
 PRICES = {
     "gemini-helium": (1.5, 7.5, 0.075), "gemini-4-neon": (3, 15, 0.15), "gemini-4-hydrogen": (1.5, 7.5, 0.075),
@@ -52,33 +58,47 @@ IMAGE_KEEP = 4  # drawings kept in the conversation
 GUIDE = """
 
 ## How your work is scored
-Most tasks have hard limits: safety, capacity, clearance, code, format or file rules. Missing one caps the score near \
-40%, however good the rest is. Once every limit is met, a better design (cheaper, lighter, closer to the optimum) \
-earns the rest.
+Hard requirements decide it: safety, capacity, clearance, code, format and file rules. Missing one usually caps the score \
+near 40%, and where the task asks for a register or matrix of requirements, one you met but did not list counts as missed. \
+Once all are met, a better design (cheaper, lighter, shorter) earns the rest.
 
 ## Method
-1. Read every document that sets a rule, in full, including addenda, replies, notes on drawings and tables. Work out \
-which version governs: a replaced, cancelled or draft document must not be used or cited as current.
-2. As you find them, call record_limits with every hard limit: what must be true, the number and unit, and the file \
-and page it comes from. Include rules on file names, formats, columns, units and rounding. Record what the task says, \
-not what you remember from a code book, unless the task points to the code.
-3. Save a complete first version of every deliverable early, then improve it.
-4. Calculate with code. Keep units in variable names. Use unrounded values until the end.
-5. For each hard limit that a program can test, call set_check with a short Python program. It must open the saved \
-deliverable, take the value from it, recalculate what it can from the source data, print the value and the limit, and \
-exit 0 when the limit is met or 1 when it is not. Do not copy numbers from your own working into it.
-6. When the limits pass and the task has something to optimise, search the options with code and keep the best that \
-still passes every check. Leave no safety margin that the task did not ask for, and none that is too thin to survive \
-rounding.
-7. Call finish with the list of deliverables and your summary. Your files are then opened and every check is run again. \
-Problems come back to you to fix.
+1. Plan. Read the task to the end. Note every file, sheet, column, unit and rounding rule it asks for. From the overview \
+below, open the documents that set rules, and look at drawings and scans with view_page. Settle which document governs each \
+subject: contract precedence first, then the latest issued revision. Superseded, draft and cancelled documents never govern.
+2. List. Call record_limits with every hard requirement, in batches: what must be true, the document, the clause, the \
+number and unit, what it applies to, and a short exact quote. A program confirms that the quote is in that document. \
+One requirement per entry. Use what the documents say, not what you remember of a code.
+3. First version. Save every deliverable early, complete, with the exact names and columns, then improve it in place. \
+Write it with one script under {box}/work that you can change and run again, never by hand twice.
+4. Calculate with code. Keep units in variable names, and do not round until the end. Work each important result out a \
+second way.
+5. Prove. Call set_check with a program that opens the saved deliverables and tests many limits at once, printing one line \
+for each: the id, PASS or FAIL, the value and the limit. It must take values from the files and recompute them from the \
+source data, not repeat numbers from your own working.
+6. Improve. Once everything passes, search the allowed options with code and keep the cheapest that still passes every \
+check. Add no margin the task did not ask for, and leave none too thin to survive rounding.
+7. Call finish with the deliverables and your summary. The files are opened and every check runs again, and problems come \
+back to you.
 
-{box} holds limitkit.py, a module of engineering helpers (units, ampacity, voltage drop, pipe loss, load combinations, \
-diaphragms, settlement, bearing, present value, tank shells, cheapest passing option, 3D routing and clash tests, IFC \
-boxes). To see it: python3 -c "import sys; sys.path.insert(0, '{box}'); import limitkit; help(limitkit)". The \
-project's own documents win over its tables. Keep scratch files in {box}/work, never beside the deliverables.
+## When the answer is a memo or a letter
+Most are marked on about 20 yes-or-no points. Put the decision in the first lines: approved, not approved, or approved only \
+when named conditions are met. Name each record it rests on with its number, revision and date. Show each figure with its \
+unit beside the limit it is compared with. Say what you found out of date, unsigned or in conflict and did not use. Say what \
+is outside your role and whose decision it is. End with who does what by when. Keep it to what was asked. If the task has a \
+tracker, case system or document store, read the matching record there, and update it when the task asks.
 
-If a fact is missing from the record, say so in the deliverable and hold that decision. Never invent a source."""
+## Helpers
+{box}/limitkit.py has tested helpers: units; ampacity, voltage drop, faults, generator dip, cable pulls, duct heat, lighting; \
+pipe flow, towers, moist air, water scaling, present value; load combinations, diaphragms, wall stiffness, drifts, punching, \
+footings, settlement, soil pressure, compaction; critical path; cheapest passing option; 3D routing of one or many runs and \
+clash tests; IFC boxes; limits(), the recorded limits for writing a register. See them with: \
+python3 -c "import sys; sys.path.insert(0, '{box}'); import limitkit; help(limitkit)" | grep -A4 NAME. \
+The project's own method and tables win over them.
+
+Save money: read only the parts you need with grep and sed, print short results, and do several things in one command. Keep \
+scratch files in {box}/work, never beside the deliverables. If a fact is missing from the record, say so in the deliverable \
+and hold that decision. Never invent a source."""
 
 READER_SYSTEM = """You are a licensed engineer checking someone else's finished work before it is issued. You did not \
 do the work, and you have no stake in it. You have tools inside the task's container. You may run programs and write \
@@ -112,7 +132,8 @@ TOOLS = [
     ),
     core.tool(
         "record_limits",
-        "Add hard limits to the list that is checked before the task can end. Send an id again to correct it.",
+        "Add hard requirements to the list that is checked before the task can end. One requirement per entry. Send an id"
+        " again to correct it.",
         ["limits"],
         limits={
             "type": "array",
@@ -121,18 +142,23 @@ TOOLS = [
                 "properties": {
                     "id": {"type": "string", "description": "Short name, a-z 0-9 and -."},
                     "must": {"type": "string", "description": "What must be true, with the number and unit."},
-                    "source": {"type": "string", "description": "File and page or section."},
+                    "document": {"type": "string", "description": "File name of the document that sets it."},
+                    "clause": {"type": "string", "description": "Its clause, table, page or sheet, as the document writes it."},
+                    "value": {"type": "string", "description": "The number it fixes, if any."},
+                    "unit": {"type": "string"},
+                    "applies_to": {"type": "string", "description": "The items it binds."},
+                    "quote": {"type": "string", "description": "4 to 15 words copied exactly from the document."},
                 },
-                "required": ["id", "must", "source"],
+                "required": ["id", "must", "document"],
             },
         },
     ),
     core.tool(
         "set_check",
-        "Attach a Python program to a recorded limit and run it. It reads the saved deliverable, prints the value and"
-        " the limit, and exits 0 when the limit is met, 1 when it is not.",
-        ["id", "program"],
-        id={"type": "string"},
+        "Attach a Python program to one or more recorded limits and run it. It reads the saved deliverables and prints one"
+        " line for each limit: its id, PASS or FAIL, then the value and the limit.",
+        ["ids", "program"],
+        ids={"type": "array", "items": {"type": "string"}},
         program={"type": "string"},
     ),
     core.tool(
@@ -179,11 +205,15 @@ def final_json(text: str) -> dict[str, Any] | None:
 class LimitBook:
   """The task's hard limits, their checks and the last result of each."""
 
+  FIELDS = ("document", "clause", "value", "unit", "applies_to", "quote")
+
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.items: dict[str, dict[str, Any]] = {}
+    self.programs: dict[str, str] = {}  # check name -> program
+    self.stuck: dict[str, int] = {}  # times in a row that a limit failed at the gate
 
-  def record(self, limits: Any) -> str:
+  async def record(self, limits: Any) -> str:
     if isinstance(limits, str):
       limits = json.loads(limits)
     added, bad = [], []
@@ -196,65 +226,128 @@ class LimitBook:
       if old and old["must"] != str(item["must"]):
         old = None  # the limit changed, so its old check no longer proves it
       self.items[key] = {
-          "program": None, "explained": None, "ok": None, "said": "",
-          **(old or {}), "must": str(item["must"]), "source": str(item.get("source") or "not given"),
+          "check": None, "explained": None, "ok": None, "said": "", "found": None,
+          **(old or {}), "must": str(item["must"]),
+          **{f: str(item.get(f) or (old or {}).get(f) or "") for f in self.FIELDS},
       }
       added.append(key)
-    note = f" Skipped (no 'must'): {bad}." if bad else ""
+    doubts = await self.confirm(added)
+    await self.save()
+    note = f"\nSkipped (no 'must'): {bad}." if bad else ""
+    if doubts:
+      note += "\nSources to look at again:\n" + "\n".join(doubts)
     return f"{len(self.items)} limits on the list. Saved: {', '.join(added) or 'none'}.{note}"
 
-  async def attach(self, key: str, program: str) -> str:
-    if key not in self.items:
-      return f"error: no limit {key!r}; record it first. On the list: {', '.join(self.items) or 'none'}"
-    await self.session.write_file(f"{BOX}/checks/{key}.py", program)
-    item = self.items[key]
-    item.update(program=program, explained=None)
-    await self.run_one(key)
-    warn = ""
+  async def confirm(self, keys: list[str]) -> list[str]:
+    """Has a program look for each quote in the document it is said to come from."""
+    keys = [k for k in keys if self.items[k]["document"]]
+    if not keys:
+      return []
+    rows = [[self.items[k]["document"], self.items[k]["quote"], self.items[k]["value"]] for k in keys]
+    try:
+      await self.session.write_file(f"{BOX}/work/sources.json", json.dumps(rows))
+      r = await self.session.exec(f"python3 {KIT} sources {BOX} {BOX}/work/sources.json", 120)
+      states = json.loads(r["output"].strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError):
+      return []
+    out = []
+    for k, (state, words) in zip(keys, states):
+      self.items[k]["found"] = state
+      if state in ("missing", "picture") or "warning" in words:
+        out.append(f"- {k}: {words}")
+    return out
+
+  async def save(self) -> None:
+    """Keeps the list in the container, so the task's own register can be written from it."""
+    rows = [{"id": k, "must": v["must"], **{f: v[f] for f in self.FIELDS}, "hard": True, "ok": v["ok"]}
+            for k, v in self.items.items()]
+    try:
+      await self.session.write_file(f"{BOX}/limits.json", json.dumps(rows, indent=1))
+    except taskbridge.TaskError:
+      pass
+
+  async def attach(self, keys: list[str], program: str) -> str:
+    unknown = [k for k in keys if k not in self.items]
+    keys = [k for k in keys if k in self.items]
+    if not keys:
+      return f"error: no limit {unknown}; record it first. On the list: {', '.join(self.items) or 'none'}"
+    name = keys[0] if len(keys) == 1 else f"{keys[0]}-and-{len(keys) - 1}-more"
+    await self.session.write_file(f"{BOX}/checks/{name}.py", program)
+    self.programs[name] = program
+    for k in keys:
+      self.items[k].update(check=name, explained=None)
+    used = {v["check"] for v in self.items.values()}
+    self.programs = {n: p for n, p in self.programs.items() if n in used}
+    await self.run_one(name)
+    warn = f"\nNot on the list: {', '.join(unknown)}." if unknown else ""
     if not re.search(r"open\(|read|load|parse|sys\.path|import ", program) or not re.search(r"/", program):
-      warn = "\nwarning: this program does not seem to open a saved file, so it proves nothing about the deliverable."
-    return f"{self.line(key)}{warn}"
+      warn += "\nwarning: this program does not seem to open a saved file, so it proves nothing about the deliverable."
+    return "\n".join(self.line(k) for k in keys) + warn
 
   def explain(self, key: str, how: str) -> str:
     if key not in self.items:
       return f"error: no limit {key!r}"
     if len(how.strip()) < 30:
       return "error: say where the deliverable shows it and how you confirmed it"
-    self.items[key].update(explained=how.strip(), program=None, ok=True, said="confirmed by reading")
+    self.items[key].update(explained=how.strip(), check=None, ok=True, said="confirmed by reading")
     return self.line(key)
 
-  async def run_one(self, key: str) -> None:
-    item = self.items[key]
-    if not item["program"]:
-      return
-    path = f"{BOX}/checks/{key}.py"
+  async def run_one(self, name: str) -> None:
+    """Runs one check program and reads its verdict on each limit it covers."""
+    keys = [k for k, v in self.items.items() if v["check"] == name]
+    path = f"{BOX}/checks/{name}.py"
     r = await self.session.exec(f"PYTHONPATH={BOX} PYTHONDONTWRITEBYTECODE=1 python3 {shlex.quote(path)}", 300)
-    item["ok"] = r["exit_code"] == 0
     said = (r["output"] or "").strip()
+    crash = ""
     if r.get("timed_out"):
-      said += " [timed out after 300 s]"
+      crash = "the check program timed out after 300 s"
     elif "Traceback (most recent call last)" in said:
-      said = "the check program itself failed: " + said[-600:]
-    item["said"] = said[-900:]
+      crash = "the check program itself failed: " + said[-600:]
+    verdicts = {}
+    for line in said.splitlines():
+      m = re.match(r"\W*([A-Za-z0-9-]+)\W+(PASS|FAIL|OK)\b(.*)", line)
+      if m and m.group(1).lower() in keys:
+        k, good = m.group(1).lower(), m.group(2) != "FAIL"
+        was = verdicts.get(k)
+        # a limit tested on many items passes only when each one does
+        verdicts[k] = (good and (was is None or was[0]), line if was is None or not good else was[1])
+    for k in keys:
+      item = self.items[k]
+      if k in verdicts and not (crash and verdicts[k][0]):
+        item["ok"], item["said"] = verdicts[k][0], verdicts[k][1].strip()[:400]
+      elif crash:
+        item["ok"], item["said"] = False, crash
+      elif len(keys) == 1:
+        item["ok"], item["said"] = r["exit_code"] == 0, said[-700:]
+      else:
+        item["ok"], item["said"] = False, "the check program printed no PASS or FAIL line for this id"
 
   async def run_all(self) -> None:
-    keys = [k for k, v in self.items.items() if v["program"]]
-    for start in range(0, len(keys), 4):
-      await asyncio.gather(*(self.run_one(k) for k in keys[start:start + 4]))
+    names = list(self.programs)
+    for start in range(0, len(names), 4):
+      await asyncio.gather(*(self.run_one(n) for n in names[start:start + 4]))
+    await self.save()
 
   def line(self, key: str) -> str:
     v = self.items[key]
     state = "PASS" if v["ok"] else "NO CHECK YET" if v["ok"] is None else "FAIL"
-    return f"{state}  {key}: {v['must']} [{v['source']}]" + (f"\n      {v['said']}" if v["said"] else "")
+    source = " ".join(x for x in (v["document"], v["clause"]) if x) or "no source"
+    return f"{state}  {key}: {v['must']} [{source}]" + (f"\n      {v['said']}" if v["said"] else "")
 
   def report(self) -> str:
-    return "\n".join(self.line(k) for k in self.items) or "no limits recorded"
+    """Failures in full, passes as a count: a long list of passes is money spent on nothing."""
+    bad = [self.line(k) for k, v in self.items.items() if not v["ok"]]
+    good = [k for k, v in self.items.items() if v["ok"]]
+    return "\n".join(bad + ([f"PASS ({len(good)}): {', '.join(good)}"] if good else [])) or "no limits recorded"
 
   def failing(self) -> list[str]:
     return [k for k, v in self.items.items() if v["ok"] is False]
 
   def unchecked(self) -> list[str]:
     return [k for k, v in self.items.items() if v["ok"] is None]
+
+  def unsourced(self) -> list[str]:
+    return [k for k, v in self.items.items() if v["found"] == "missing"]
 
 
 class LimitAgent(core.Agent):
@@ -269,6 +362,12 @@ class LimitAgent(core.Agent):
     self.best: list[str] = []
     self.ending: str | None = None
     self.kit_ready = False
+    self.hard_until = PLAN_TURNS  # model calls up to this one think at full effort
+    self.turns = 0
+    self.count = {"prompt_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "file_problems": 0,
+                  "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0}
+    self.warned: set[str] = set()
+    self.outputs = 0
     self.tools += [t for t in TOOLS if LIMITS or t["function"]["name"] not in LIMIT_TOOLS]
 
   # ---------------------------------------------------------------- start
@@ -283,15 +382,20 @@ class LimitAgent(core.Agent):
       self.kit_ready = True
       roots = [self.session.workdir] + re.findall(r"(?<![\w.])/(?:filesystem|app|data|workspace|root/data)\b(?:/[\w.-]+)*",
                                                   self.session.instruction)
+      want = sorted({p.rstrip("/.") for p in roots} - {"", "/"}) or ["."]
+      top = [p for p in want if not any(p != q and p.startswith(q + "/") for q in want)]
       r = await self.session.exec(
-          "python3 - <<'PY'\nimport os,sys\n"
-          f"sys.path.insert(0,{BOX!r})\nimport limitkit\n"
-          f"want={sorted(set(roots))!r}\n"
-          "want=[p for p in want if os.path.exists(p)]\n"
-          "top=[p for p in want if not any(p!=q and p.startswith(q.rstrip('/')+'/') for q in want)]\n"
-          "top=[p for p in top if p!='/'] or ['.']\n"
-          "print(limitkit.recon(top))\nPY", 300)
-      return core.clip(r["output"] or "", 14_000) if r["exit_code"] == 0 else ""
+          f"for d in {' '.join(shlex.quote(p) for p in top)}; do [ -e \"$d\" ] && printf '%s\\0' \"$d\"; done"
+          f" | xargs -0 -r python3 {KIT} intake {BOX}", 600)
+      if r["exit_code"] != 0:
+        await self.session.log(f"intake failed: {(r['output'] or '')[-300:]}")
+        return ""
+      text, _, counts = (r["output"] or "").rpartition("COUNTS ")
+      try:
+        self.count.update(json.loads(counts))
+      except ValueError:
+        pass
+      return core.clip(text.strip(), 26_000)
     except taskbridge.TaskError as exc:
       await self.session.log(f"setup: {exc}")
       return ""
@@ -311,8 +415,7 @@ class LimitAgent(core.Agent):
       system += GUIDE.replace("{box}", BOX)
     first = self.session.instruction
     if project:
-      first += ("\n\n---\nMap of the project files, made by a program before you started (names and word counts"
-                " only, so open what matters):\n" + project)
+      first += "\n\n---\nOverview of the project files, made by a program before you started:\n" + project
     self.messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
     nudges, head = 0, ""
     while True:
@@ -321,6 +424,7 @@ class LimitAgent(core.Agent):
         return await self.wrap_up("Time is almost up.")
       if self.usd > MAX_TASK_USD:
         return await self.wrap_up("The budget for this task is used up.")
+      self.set_effort()
       try:
         reply = await self.complete(head=head)
       except core.OutOfTime:
@@ -360,18 +464,66 @@ class LimitAgent(core.Agent):
         if isinstance(result, tuple):
           result, url = result
           pictures.append((result, url))
-        self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+        self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": await self.shorten(result)})
       if self.ending is not None:
         return self.ending
-      left = self.session.time_left()
-      if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      self.messages[-1]["content"] += await self.reminder()
       self.show(pictures)
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
   def say(self, text: str) -> None:
     self.messages.append({"role": "user", "content": text})
+
+  # ------------------------------------------------------- money and attention
+  def set_effort(self) -> None:
+    """Full effort for the plan and for repairs, the routine one in between."""
+    if self.effort:
+      hard = self.turns < self.hard_until
+      self.effort = {"reasoning_effort": core.EFFORT if hard else ROUTINE_EFFORT}
+    self.turns += 1
+
+  async def shorten(self, result: str) -> str:
+    """Shows the model the start and the end of a long result, and keeps the whole in a file."""
+    if len(result) <= RESULT_CHARS + 500:
+      return result
+    self.outputs += 1
+    path = f"{BOX}/work/result-{self.outputs}.txt"
+    try:
+      await self.session.write_file(path, result)
+    except taskbridge.TaskError:
+      return core.clip(result, RESULT_CHARS)
+    return core.clip(result, RESULT_CHARS) + f"\n[the longer version is in {path}; search it with grep]"
+
+  async def reminder(self) -> str:
+    """Time and money left, said only when it matters."""
+    left = self.session.time_left()
+    used = self.usd / MAX_TASK_USD
+    words = f"\n[{int(left // 60)} minutes left]" if left is not None and (left < 3600 or self.turns % 10 == 1) else ""
+    if used > 0.3 and "first" not in self.warned:
+      self.warned.add("first")
+      missing = self.named_outputs([])
+      if missing:
+        r = await self.session.exec("ls -d " + " ".join(shlex.quote(m) for m in missing) + " 2>/dev/null", 60)
+        missing = [m for m in missing if m not in (r["output"] or "").split("\n")]
+      if missing:
+        words += ("\n[30% of this task's money is used and these files do not exist yet: " + ", ".join(missing)
+                  + ". Save a complete first version now.]")
+    if used > 0.6 and "late" not in self.warned:
+      self.warned.add("late")
+      words += "\n[60% of this task's money is used. Finish what decides the score, then call finish.]"
+    if used > 0.85 and "last" not in self.warned:
+      self.warned.add("last")
+      words += "\n[85% of this task's money is used. Save the files and call finish now.]"
+    return words
+
+  def metrics(self) -> str:
+    """Counters for the run page: numbers only, so they can be public."""
+    book = self.book
+    row = {"usd": round(self.usd, 4), "turns": self.turns, "gate_rounds": self.gate_rounds, "limits": len(book.items),
+           "limits_failing": len(book.failing()), "limits_unproven": len(book.unchecked()),
+           "limits_passing": sum(1 for v in book.items.values() if v["ok"]), **self.count}
+    return "METRIC " + json.dumps({k: round(v, 4) for k, v in row.items()})
 
   # -------------------------------------------------------------- pictures
   def show(self, pictures: list[tuple[str, str]]) -> None:
@@ -425,6 +577,8 @@ class LimitAgent(core.Agent):
     if mine is None:
       return await super().run_tool(name, args)
     await self.session.log(f"{name} {json.dumps(args)[:300]}")
+    if name == "set_check" and not args.get("program"):
+      return "error: send the program"
     try:
       result = await mine(**args)
       return result if isinstance(result, tuple) else core.clip(result)
@@ -432,10 +586,12 @@ class LimitAgent(core.Agent):
       return f"error: {type(exc).__name__}: {exc}"
 
   async def record_limits(self, limits: Any) -> str:
-    return self.book.record(limits)
+    return await self.book.record(limits)
 
-  async def set_check(self, id: str, program: str) -> str:  # pylint: disable=redefined-builtin
-    return await self.book.attach(id, program)
+  async def set_check(self, program: str, ids: Any = None, id: str = "") -> str:  # pylint: disable=redefined-builtin
+    if isinstance(ids, str):
+      ids = re.findall(r"[A-Za-z0-9-]+", ids)
+    return await self.book.attach([str(k).lower() for k in (ids or [id])], program)
 
   async def explain_limit(self, id: str, how_confirmed: str) -> str:  # pylint: disable=redefined-builtin
     return self.book.explain(id, how_confirmed)
@@ -491,17 +647,31 @@ class LimitAgent(core.Agent):
     parts = []
     if bad:
       parts.append("Files:\n- " + "\n- ".join(bad))
+    self.count["file_problems"] = len(bad)
+    self.count["unsourced"] = len(self.book.unsourced())
+    self.book.stuck = {k: self.book.stuck.get(k, 0) + 1 for k in failing}
     if failing:
       parts.append("Limits that fail on the saved files:\n" + "\n".join(self.book.line(k) for k in failing))
+      again = [k for k in failing if self.book.stuck[k] > 1]
+      if again:
+        parts.append("These failed before too: " + ", ".join(again) + ". Patching has not worked. Go back to the source,"
+                     " work the requirement out again by another method, and check the check program as well.")
     if LIMITS and unchecked:
       parts.append("Limits with no proof yet (use set_check, or explain_limit when no program can test it):\n"
                    + "\n".join(self.book.line(k) for k in unchecked))
     if LIMITS and not self.book.items and self.gate_rounds == 1:
       parts.append("You recorded no hard limits. Read the task and its documents again and record every one, including"
                    " file and format rules. If there are truly none, call finish again.")
+    if LIMITS and self.gate_rounds == 1 and self.book.unsourced():
+      parts.append("Limits whose quote or number is not in the document you named. Correct the document, clause or value, or"
+                   " drop the limit if nothing supports it:\n"
+                   + "\n".join(self.book.line(k) for k in self.book.unsourced()[:25]))
     await self.session.log(
         f"gate {self.gate_rounds}: {len(bad)} file problems, {len(self.book.items)} limits, {len(failing)} failing,"
         f" {len(unchecked)} unproven, ${self.usd:.2f} so far")
+    await self.session.log(self.metrics())
+    if parts:
+      self.hard_until = self.turns + FIX_TURNS
     if parts and not last:
       if notes:
         parts.append("Worth a look:\n- " + "\n- ".join(notes))
@@ -514,7 +684,9 @@ class LimitAgent(core.Agent):
     if READER and not self.read_once and not last and self.time_for_reader():
       self.read_once = True
       problems = await self.independent_reader(paths)
+      self.count["reader_problems"] = len(problems)
       if problems:
+        self.hard_until = self.turns + FIX_TURNS
         listed = "\n".join(
             f"{i}. {p.get('what')} ({p.get('where')}). Evidence: {p.get('evidence')}"
             for i, p in enumerate(problems, 1))
@@ -527,7 +699,7 @@ class LimitAgent(core.Agent):
 
   def time_for_reader(self) -> bool:
     left = self.session.time_left()
-    return (left is None or left > 900) and self.usd < MAX_TASK_USD * 0.75
+    return (left is None or left > 900) and self.usd < MAX_TASK_USD * (1 - READER_SHARE)
 
   async def keep(self, paths: list[str]) -> None:
     """Saves a copy of deliverables that passed everything."""
@@ -554,6 +726,9 @@ class LimitAgent(core.Agent):
       await self.session.log(f"reader stopped: {type(exc).__name__}: {str(exc)[:200]}")
       found = None
     self.usd += reader.usd
+    self.count["reader_usd"] = reader.usd
+    for k in ("prompt_tokens", "cached_tokens", "output_tokens", "thinking_tokens"):
+      self.count[k] += reader.count[k]
     problems = [p for p in (found or {}).get("problems", []) if isinstance(p, dict) and p.get("what")]
     problems.sort(key=lambda p: not p.get("hard_limit"))
     await self.session.log(f"reader: {len(problems)} problems, ${reader.usd:.2f}")
@@ -582,6 +757,9 @@ class LimitAgent(core.Agent):
     # some endpoints leave thinking out of completion_tokens but count it in the total
     if total and total - (u.prompt_tokens or 0) - out == thinking > 0:
       out += thinking
+    for k, v in (("prompt_tokens", u.prompt_tokens or 0), ("cached_tokens", cached), ("output_tokens", out),
+                 ("thinking_tokens", thinking)):
+      self.count[k] += v
     i, o, c = PRICES.get(core.MODEL, (3, 15, 0.3))
     self.usd += (((u.prompt_tokens or 0) - cached) * i + cached * c + out * o) / 1e6
 
@@ -613,7 +791,7 @@ class Reader(LimitAgent):
     summary, found = self.session.final_message, None
     try:
       for turn in range(READER_TURNS + 1):
-        final = turn == READER_TURNS
+        final = turn == READER_TURNS or self.usd > MAX_TASK_USD * READER_SHARE
         if final:
           self.say("Stop checking now and report what you have confirmed, as the JSON object.")
         reply = await self.complete(tool_choice="none" if final else "auto")
@@ -635,7 +813,7 @@ class Reader(LimitAgent):
           if isinstance(result, tuple):
             pictures.append(result)
             result = result[0]
-          self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+          self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": await self.shorten(result)})
         self.show(pictures)
         if self.prompt_tokens > self.compact_at():
           await self.compact()
@@ -655,4 +833,8 @@ async def solve(session: taskbridge.Session) -> str:
   try:
     return await agent.run()
   finally:
-    print(f"spent about ${agent.usd:.2f}", file=sys.stderr)
+    print(agent.metrics(), file=sys.stderr)
+    try:
+      await session.log(agent.metrics())
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass  # the evaluator may have hung up already

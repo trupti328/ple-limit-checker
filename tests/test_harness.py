@@ -105,8 +105,9 @@ class Whole(unittest.TestCase):
     return [("finish", {"deliverables": [f"{self.d}/output/answer.json"], "summary": words})]
 
   def limit(self):
-    return [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "source": "criteria.md"}]}),
-            ("set_check", {"id": "load", "program": CHECK.format(d=self.d)})]
+    return [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "document": "criteria.md", "value": "40",
+                                            "quote": "must not exceed 40 psf"}]}),
+            ("set_check", {"ids": ["load"], "program": CHECK.format(d=self.d)})]
 
   def answer(self):
     return json.loads(pathlib.Path(self.d, "output/answer.json").read_text())["psf"]
@@ -148,7 +149,7 @@ class Whole(unittest.TestCase):
     self.assertEqual(self.answer(), 30)
 
   def test_changed_limit_needs_a_new_check(self):
-    change = [("record_limits", {"limits": [{"id": "load", "must": "load <= 30 psf", "source": "addendum"}]})]
+    change = [("record_limits", {"limits": [{"id": "load", "must": "load <= 30 psf", "document": "addendum.pdf"}]})]
     self.go([self.write(39), self.limit(), change, self.finish(), self.limit(), self.finish()])
     self.assertIn("NO CHECK YET  load: load <= 30 psf", self.told())
 
@@ -163,6 +164,65 @@ class Whole(unittest.TestCase):
   def test_out_of_time_still_answers(self):
     out = self.go(["Wrote nothing in time."], seconds=0.0001 + 8)
     self.assertTrue(isinstance(out, str))
+
+  def test_one_program_proves_many_limits(self):
+    both = [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "document": "criteria.md", "quote": "must not exceed 40 psf"},
+                                          {"id": "floor", "must": "load >= 10 psf", "document": "criteria.md"}]})]
+    program = (f"import json\nv = json.load(open('{self.d}/output/answer.json'))['psf']\n"
+               "print('load', 'PASS' if v <= 40 else 'FAIL', v, 40)\nprint('floor: PASS a 1')\n"
+               "print('floor:', 'PASS' if v >= 10 else 'FAIL', v, 10)\nprint('floor: PASS z 1')\n")
+    self.go([self.write(5), both, [("set_check", {"ids": ["load", "floor"], "program": program})], self.finish(), self.write(20),
+             self.finish()])
+    self.assertIn("FAIL  floor: load >= 10 psf [criteria.md]\\n      floor: FAIL 5 10", self.told())
+    self.assertEqual(self.answer(), 20)
+    saved = json.loads(pathlib.Path(harness.BOX, "limits.json").read_text())
+    self.assertEqual([(r["id"], r["ok"]) for r in saved], [("load", True), ("floor", True)])
+
+  def test_silent_program_proves_nothing(self):
+    both = [("record_limits", {"limits": [{"id": "load", "must": "a", "document": "criteria.md"}, {"id": "b", "must": "b", "document": "criteria.md"}]})]
+    self.go([self.write(5), both, [("set_check", {"ids": ["load", "b"], "program": f"open('{self.d}/criteria.md')\nprint('load PASS')"})]]
+            + [self.finish()] * 9)
+    self.assertIn("printed no PASS or FAIL line", self.told())
+
+  def test_quote_that_is_not_in_the_document(self):
+    wrong = [("record_limits", {"limits": [{"id": "load", "must": "load <= 60 psf", "document": "criteria.md", "value": "60",
+                                            "quote": "must not exceed 60 psf"}]})]
+    self.go([self.write(5), wrong, self.limit(), self.finish()])
+    self.assertIn("these words are not in criteria.md", self.told())
+
+  def test_effort_is_high_for_the_plan_and_for_repairs(self):
+    look = [("bash", {"command": "true"})]
+    self.go([look] * (harness.PLAN_TURNS + 1) + [self.write(55), self.limit(), self.finish(), self.write(30), self.finish()])
+    efforts = [c["reasoning_effort"] for c in SCRIPT["calls"]]
+    self.assertEqual(efforts[0], "high")
+    self.assertEqual(efforts[harness.PLAN_TURNS + 2], "medium")
+    self.assertEqual(efforts[harness.PLAN_TURNS + 4], "high")  # after the work came back
+
+  def test_same_failure_twice_asks_for_another_method(self):
+    self.go([self.write(99), self.limit()] + [self.finish("x")] * 9)
+    self.assertIn("These failed before too: load", self.told())
+
+  def test_long_result_is_shortened_and_kept(self):
+    self.go([[("bash", {"command": "seq 1 9000"})], self.write(5), self.limit(), self.finish()])
+    shown = next(m["content"] for m in SCRIPT["calls"][1]["messages"] if m["role"] == "tool")
+    self.assertLess(len(shown), harness.RESULT_CHARS + 900)
+    kept = pathlib.Path(harness.BOX, "work/result-1.txt").read_text()
+    self.assertIn("\n5000\n", kept) if len(kept) > 40000 else self.assertGreater(len(kept), harness.RESULT_CHARS)
+
+  def test_money_runs_out(self):
+    old, harness.MAX_TASK_USD = harness.MAX_TASK_USD, 0.006
+    try:
+      out = self.go([self.write(5), self.limit(), [("bash", {"command": "true"})], "Handed in what there is."])
+    finally:
+      harness.MAX_TASK_USD = old
+    self.assertEqual(out, "Handed in what there is.")
+    self.assertIn("of this task's money is used", self.told())
+
+  def test_counters_hold_only_numbers(self):
+    self.go([self.write(5), self.limit(), self.finish()])
+    row = json.loads(next(x for x in reversed(self.session.logs) if x.startswith("METRIC "))[7:])
+    self.assertTrue(all(isinstance(v, (int, float)) for v in row.values()))
+    self.assertEqual((row["limits"], row["limits_passing"], row["docs"]), (1, 1, 1))
 
   def test_picture(self):
     try:

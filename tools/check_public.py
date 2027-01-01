@@ -17,7 +17,7 @@ BANNED = [
     (re.compile(r"(^|/)(instruction\.md|task\.toml|wiki_dump\.sql)$"), "a task file"),
     (re.compile(r"\.(pem|key|env)$"), "a key file"),
 ]
-ALLOWED = {"tools/results_public.pem"}
+ALLOWED: set[str] = set()
 
 
 def problems(names: list[str]) -> list[str]:

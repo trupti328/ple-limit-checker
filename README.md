@@ -6,12 +6,18 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 
 ## How a task runs
 
-1. **Map:** a program lists the project's files, the ones with the most requirements in them, and the ones that look replaced or cancelled. This costs no tokens.
-2. **Solve:** the model works with a shell, file tools, page pictures and the task's own apps. It records every hard limit with its source.
-3. **Prove:** each limit gets a small program that opens the saved deliverable, recalculates the value and passes or fails.
-4. **Gate:** `finish` opens every file and runs every check again. Failures go back to the model.
-5. **Second engineer:** a fresh conversation reads the sources and the files without seeing the list, and reports confirmed problems.
-6. **Undo:** if a later edit breaks a limit, the last version that passed is put back.
+1. **Open every file.** A program saves the text of every page, marks drawings and scans that need eyes, lists each document's number, revision and date, and pulls out the sentences that set rules. This costs no tokens.
+2. **Decide which papers count.** The model reads the request and that list, and settles which document governs.
+3. **List every limit, with its source.** Each limit names its document, clause and value, with a short quote. A program confirms that the quote is really there.
+4. **Save a complete first version early,** then calculate with tested helpers and search the allowed options with code.
+5. **Prove.** Check programs open the saved files, recompute the values, and pass or fail each limit.
+6. **Gate.** `finish` opens every file, archives included, and runs every check again. A limit that fails twice has to be worked out another way.
+7. **Second look.** A fresh conversation reads the sources and the files without seeing the list, on at most a fifth of the money.
+8. **Undo.** If a later edit breaks a limit, the last version that passed is put back.
+
+## What keeps the cost down
+
+Full thinking effort goes to the plan and to repairs, a lower one to routine steps. Long results are shortened and kept in a file. Each task has a money limit, and paid practice runs go one at a time and stop before the total in `budget.json`. Each of these is an environment setting in `submission.yaml`, so its effect can be measured.
 
 ## Files
 
@@ -25,7 +31,7 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 
 ## What is not here
 
-The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores: the full result leaves the runner encrypted. `tools/check_public.py` fails the build if practice data is ever committed.
+The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores and the harness's own counters. Nothing else leaves the runner. `tools/check_public.py` fails the build if practice data is ever committed.
 
 ## Scores
 

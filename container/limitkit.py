@@ -8,7 +8,7 @@ docstring names. Project documents always win over the tables in this file.
     import limitkit as lk
 
 Command line:
-    python3 limitkit.py recon DIR...      map of the project files
+    python3 limitkit.py intake STORE DIR...   read every file, save the text, print an overview
     python3 limitkit.py audit FILE...     can each deliverable be opened and read
     python3 limitkit.py page FILE N OUT   render one page or sheet as a PNG
 """
@@ -168,6 +168,118 @@ def transformer_fault(kva, volts_ll, z_pct):
     return amps(kva, volts_ll) * 100.0 / z_pct
 
 
+CMIL = dict(zip(SIZES, [4110, 6530, 10380, 16510, 26240, 41740, 52620, 66360, 83690, 105600, 133100, 167800, 211600,
+                        250000, 300000, 350000, 400000, 500000, 600000, 750000]))
+OCPD = [15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500,
+        600, 700, 800, 1000, 1200, 1600, 2000, 2500, 3000, 4000, 5000, 6000]
+
+
+def next_ocpd(amperes):
+    """Smallest standard breaker or fuse at or above amperes (NEC 240.6(A))."""
+    return next(s for s in OCPD if s >= amperes - 1e-9)
+
+
+def source_z_pct(kva, fault_kva):
+    """Source impedance in percent on the transformer's own kVA."""
+    return 100.0 * kva / fault_kva
+
+
+def fault_at_end(isc, length_ft, c_value, volts_ll, sets=1):
+    """Three-phase fault at the far end of a cable, point-to-point method. c_value: the published C of the cable."""
+    f = math.sqrt(3) * length_ft * isc / (sets * c_value * volts_ll)
+    return isc / (1 + f)
+
+
+def generator_dip(xd_pu, gen_kva, start_kva):
+    """Voltage dip, share of rated, when a load of start_kva is thrown on. xd_pu: transient reactance."""
+    return xd_pu / (xd_pu + gen_kva / float(start_kva))
+
+
+def pull_weight_factor(d, big_d, n=3, cradled=None):
+    """w for cables of diameter d in a conduit of inside diameter big_d. Cradled when big_d / d >= 2.5."""
+    if n == 1:
+        return 1.0
+    x = d / (big_d - d)
+    if n > 3:
+        return 1.4
+    if n == 3 and (big_d / d >= 2.5 if cradled is None else cradled):
+        return 1 + 4 / 3.0 * x * x
+    return 1 / math.sqrt(1 - x * x)
+
+
+def pull(path, weight, mu, w=1.0, t0=0.0):
+    """Cable pulling tension after each part of path, in the order it is pulled.
+
+    path: ("straight", length) or ("slope", length, degrees up) or ("bend", degrees). weight: all cables, per unit length.
+    Never lets a downhill part go below zero.
+    """
+    out, t = [], t0
+    for part in path:
+        if part[0] == "straight":
+            t += w * mu * weight * part[1]
+        elif part[0] == "slope":
+            a = math.radians(part[2])
+            t = max(0.0, t + weight * part[1] * (math.sin(a) + w * mu * math.cos(a)))
+        elif part[0] == "bend":
+            t *= math.exp(w * mu * math.radians(part[1]))
+        else:
+            raise ValueError("unknown part %r" % (part[0],))
+        out.append(t)
+    return out
+
+
+def pull_both(path, weight, mu, w=1.0, t0=0.0):
+    """(forward tensions, reverse tensions). The end with the lower maximum is the better one to pull from."""
+    back = [(p[0], p[1], -p[2]) if p[0] == "slope" else p for p in reversed(path)]
+    return pull(path, weight, mu, w, t0), pull(back, weight, mu, w, t0)
+
+
+def sidewall(tension, radius, w=1.0, n=1, cradled=False):
+    """Sidewall pressure on the worst cable of a bend, force per unit of radius."""
+    if n == 1:
+        return tension / radius
+    return (3 * w - 2) * tension / (3 * radius) if n == 3 and cradled else w * tension / (2 * radius)
+
+
+def conduit_fill(diameters, inside):
+    """Percent of the conduit area filled. Usual limits: 53 for one cable, 31 for two, 40 for more."""
+    return 100.0 * sum(d * d for d in diameters) / inside ** 2
+
+
+def jam_ratio(d, inside):
+    """Inside diameter over cable diameter. Three cables can jam from about 2.8 to 3.2."""
+    return inside / d
+
+
+def buried_rise(target, sources, rho):
+    """Temperature rise (K) that buried heat sources cause at a point, by the image method.
+
+    target: (x, depth) in metres. sources: [(x, depth, W per m)]. rho: soil resistivity, K m/W. Leave the target's own
+    heat out and add it with its own diameter: W rho / (2 pi) ln(4 depth / diameter).
+    """
+    x, y = target
+    total = 0.0
+    for sx, sy, heat in sources:
+        near = math.hypot(x - sx, y - sy)
+        if near == 0:
+            raise ValueError("a source sits on the target")
+        total += heat * rho / (2 * math.pi) * math.log(math.hypot(x - sx, y + sy) / near)
+    return total
+
+
+def light_level(number, lumens, cu, llf, area):
+    """Average maintained level: lux with m2, footcandles with ft2."""
+    return number * lumens * cu * llf / area
+
+
+def lights_needed(level, area, lumens, cu, llf):
+    return math.ceil(level * area / (lumens * cu * llf) - 1e-9)
+
+
+def room_cavity_ratio(length, width, cavity_height):
+    return 5.0 * cavity_height * (length + width) / (length * width)
+
+
 # --------------------------------------------------------- fluids, mechanical
 def water(temp_c):
     """(density kg/m3, dynamic viscosity Pa s) for liquid water, 0 to 100 C."""
@@ -245,6 +357,72 @@ def remaining_life(t_actual, t_required, rate):
     return max(0.0, (t_actual - t_required) / rate)
 
 
+def gpm_velocity(gpm, inside_in):
+    """Speed in ft/s."""
+    return 0.40853 * gpm / inside_in ** 2
+
+
+def gpm_for(ft_s, inside_in):
+    return ft_s * inside_in ** 2 / 0.40853
+
+
+def left_after_rinse(volumes):
+    """Share of a dissolved chemical left after rinsing a well mixed loop with this many of its volumes."""
+    return math.exp(-volumes)
+
+
+def sat_pressure(temp_c):
+    """Water vapour pressure over water at saturation, Pa, 0 to 200 C (Hyland and Wexler)."""
+    k = temp_c + 273.15
+    return math.exp(-5800.2206 / k + 1.3914993 - 0.048640239 * k + 4.1764768e-5 * k ** 2 - 1.4452093e-8 * k ** 3
+                    + 6.5459673 * math.log(k))
+
+
+def humidity_ratio(temp_c, rh=None, wet_bulb_c=None, pressure=101325.0):
+    """kg water per kg dry air, from relative humidity (0 to 1) or wet bulb."""
+    if wet_bulb_c is None:
+        pw = rh * sat_pressure(temp_c)
+        return 0.621945 * pw / (pressure - pw)
+    ws = humidity_ratio(wet_bulb_c, 1.0, None, pressure)
+    return ((2501 - 2.326 * wet_bulb_c) * ws - 1.006 * (temp_c - wet_bulb_c)) / (2501 + 1.86 * temp_c - 4.186 * wet_bulb_c)
+
+
+def air_enthalpy(temp_c, w):
+    """kJ per kg dry air."""
+    return 1.006 * temp_c + w * (2501 + 1.86 * temp_c)
+
+
+def saturation_ph(tds, temp_c, calcium, alkalinity):
+    """Langelier pHs. tds mg/L; calcium and alkalinity mg/L as CaCO3, of the water as it circulates."""
+    a = (math.log10(tds) - 1) / 10
+    b = -13.12 * math.log10(temp_c + 273) + 34.55
+    return (9.3 + a + b) - (math.log10(calcium) - 0.4 + math.log10(alkalinity))
+
+
+def lsi(ph, phs):
+    """Langelier index: above 0 scales, below 0 corrodes."""
+    return ph - phs
+
+
+def ryznar(ph, phs):
+    """Ryznar index: about 6.2 to 6.8 is neutral, lower scales, higher corrodes."""
+    return 2 * phs - ph
+
+
+def upv(rate, years, escalation=0.0):
+    """Factor that turns a yearly cost at today's prices into present value, end-of-year (UPV, or UPV* with escalation)."""
+    return sum(((1 + escalation) / (1 + rate)) ** t for t in range(1, years + 1))
+
+
+def fire_diameter(q_kw, temp_k=293.0, rho=1.204, cp=1.005, g=9.81):
+    """Characteristic fire diameter D*, m."""
+    return (q_kw / (rho * cp * temp_k * math.sqrt(g))) ** 0.4
+
+
+def puffing_hz(diameter_m):
+    return 1.5 / math.sqrt(diameter_m)
+
+
 # --------------------------------------------------------------- structural
 def lrfd(d=0, l=0, lr=0, s=0, r=0, w=0, e=0, f1=0.5, edition="7-16"):
     """ASCE 7 basic strength combinations as a dict. f1 is 1.0 for heavy or public live load.
@@ -305,6 +483,49 @@ def rigid_shares(force, walls, load_x, load_y, axis="y"):
     return out
 
 
+def pier_stiffness(height, length, thickness, e, g=None, fixed_top=False):
+    """Force per unit of sway of a solid wall pier. One unit system. g defaults to 0.4 e."""
+    i, a = thickness * length ** 3 / 12.0, thickness * length
+    return 1 / (height ** 3 / ((12.0 if fixed_top else 3.0) * e * i) + 1.2 * height / (a * (g or 0.4 * e)))
+
+
+def diaphragm_sag(w, span, depth, g_prime, ei=None):
+    """Mid-span sag of a simple-span deck diaphragm: shear part, plus the chord part when ei is given."""
+    return w * span ** 2 / (8 * depth * g_prime) + (5 * w * span ** 4 / (384 * ei) if ei else 0.0)
+
+
+def floor_force(forces, weights, level, sds, ie=1.0):
+    """Seismic diaphragm force Fpx (ASCE 7 12.10.1). Lists run from the lowest level up; level is an index."""
+    wpx = weights[level]
+    raw = sum(forces[level:]) / sum(weights[level:]) * wpx
+    return min(max(raw, 0.2 * sds * ie * wpx), 0.4 * sds * ie * wpx)
+
+
+def snow_drift(pg, fetch, edition="7-16", winter_wind=None, importance=1.0):
+    """Leeward drift at a step: (height ft, peak surcharge psf, width ft, density pcf). pg in psf, fetch in ft.
+
+    Uncapped: compare the height with the clear step above the balanced snow. 7-22 needs the winter wind parameter.
+    """
+    density = min(0.13 * pg + 14, 30.0)
+    if edition == "7-22":
+        hd = 1.5 * math.sqrt(pg ** 0.74 * fetch ** 0.70 * winter_wind ** 1.7 / density)
+    else:
+        hd = math.sqrt(importance) * (0.43 * fetch ** (1 / 3.0) * (pg + 10) ** 0.25 - 1.5)
+    hd = max(hd, 0.0)
+    return hd, hd * density, 4 * hd, density
+
+
+def punching_stress(fc, d, perimeter, beta=1.0, alpha_s=40, lam=1.0, size_effect=False):
+    """Two-way shear stress the concrete carries, psi (ACI 318), before phi. d in inches."""
+    k = min(4.0, 2 + 4.0 / beta, 2 + alpha_s * d / perimeter)
+    return k * lam * math.sqrt(fc) * (min(1.0, math.sqrt(2 / (1 + d / 10.0))) if size_effect else 1.0)
+
+
+def interaction(parts):
+    """Sum of demand / capacity for (demand, capacity) pairs, or (demand, capacity, power)."""
+    return sum((p[0] / p[1]) ** (p[2] if len(p) > 2 else 1) for p in parts)
+
+
 # -------------------------------------------------------- geotechnical, civil
 def bearing_factors(phi_deg):
     """(Nc, Nq, Ngamma): Prandtl, Reissner and Vesic."""
@@ -344,9 +565,99 @@ def weir(c, length, head):
     return c * length * max(head, 0.0) ** 1.5
 
 
+def footing_pressure(load, b, l, e=0.0):
+    """(max, min) pressure under a footing with the load off centre by e along b. Min is 0 once the heel lifts."""
+    if e < 0 or e >= b / 2:
+        raise ValueError("the load is off the footing")
+    if e <= b / 6:
+        return load / (b * l) * (1 + 6 * e / b), load / (b * l) * (1 - 6 * e / b)
+    return 4 * load / (3 * l * (b - 2 * e)), 0.0
+
+
+def bearing_capacity(c, q, gamma, b, l, phi_deg, e_b=0.0, e_l=0.0):
+    """Ultimate bearing stress on the effective area b' l': Vesic factors and shape factors, no depth or slope terms."""
+    b1, l1 = sorted((b - 2 * e_b, l - 2 * e_l))
+    nc, nq, ng = bearing_factors(phi_deg)
+    r, tan = b1 / l1, math.tan(math.radians(phi_deg))
+    return c * nc * (1 + r * nq / nc) + q * nq * (1 + r * tan) + 0.5 * gamma * b1 * ng * (1 - 0.4 * r)
+
+
+def earth_coefficients(phi_deg):
+    """Rankine (Ka, Kp), level ground."""
+    ka = math.tan(math.pi / 4 - math.radians(phi_deg) / 2) ** 2
+    return ka, 1 / ka
+
+
+def pier_stress(q, area_ratio, stiffness_ratio):
+    """Aggregate pier under a rigid footing: (stress on the pier, stress on the soil)."""
+    soil = q / (area_ratio * stiffness_ratio + 1 - area_ratio)
+    return soil * stiffness_ratio, soil
+
+
+def dry_density(wet, moisture):
+    """moisture as a share, such as 0.12."""
+    return wet / (1 + moisture)
+
+
+def oversize_density(fine_max, coarse_share, coarse_gs=2.67, water=62.4):
+    """Laboratory maximum corrected for stones: share by dry mass, density in water's units."""
+    return 1 / ((1 - coarse_share) / fine_max + coarse_share / (coarse_gs * water))
+
+
+def schedule(tasks):
+    """Critical path. tasks: {id: (duration, [predecessor or (predecessor, kind, lag)])}, kinds FS SS FF SF.
+
+    Returns {id: {"start", "finish", "float", "critical"}} with start at 0. Raises on a loop or an unknown predecessor.
+    """
+    links = {k: [(p, "FS", 0) if not isinstance(p, (tuple, list)) else (p[0], p[1], p[2] if len(p) > 2 else 0)
+                 for p in v[1]] for k, v in tasks.items()}
+    order, todo = [], dict(links)
+    while todo:
+        ready = [k for k, ps in todo.items() if all(p[0] not in todo for p in ps)]
+        for k in ready:
+            for p in links[k]:
+                if p[0] not in tasks:
+                    raise ValueError("%s follows %s, which is not a task" % (k, p[0]))
+        if not ready:
+            raise ValueError("the links loop: %s" % sorted(todo))
+        order += ready
+        for k in ready:
+            del todo[k]
+    early = {}
+    for k in order:
+        dur, start = tasks[k][0], 0
+        for p, kind, lag in links[k]:
+            base = early[p] + (tasks[p][0] if kind[0] == "F" else 0) + lag
+            start = max(start, base - (dur if kind[1] == "F" else 0))
+        early[k] = start
+    end = max(early[k] + tasks[k][0] for k in order)
+    late = {k: end - tasks[k][0] for k in order}
+    for k in reversed(order):
+        for p, kind, lag in links[k]:
+            top = late[k] + (tasks[k][0] if kind[1] == "F" else 0) - lag
+            late[p] = min(late[p], top - (tasks[p][0] if kind[0] == "F" else 0))
+    return {k: {"start": early[k], "finish": early[k] + tasks[k][0], "float": late[k] - early[k],
+                "critical": late[k] - early[k] <= 1e-9} for k in order}
+
+
+def double_booked(plan, uses):
+    """Tasks that need the same single resource at once. plan: schedule() output. uses: {task: resource}."""
+    out, names = [], sorted(uses, key=lambda k: plan[k]["start"])
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if uses[a] == uses[b] and plan[b]["start"] < plan[a]["finish"] - 1e-9 and plan[a]["start"] < plan[b]["finish"] - 1e-9:
+                out.append((uses[a], a, b))
+    return out
+
+
 # --------------------------------------------------- sound, a sum on a log scale
 def sum_db(levels):
     return 10 * math.log10(sum(10 ** (x / 10.0) for x in levels))
+
+
+def sound_at(power_db, distance_m, ground=False):
+    """Sound pressure level from a point source: 11 dB constant in open air, 8 over hard ground."""
+    return power_db - 20 * math.log10(distance_m) - (8 if ground else 11)
 
 
 # ------------------------------------------------------------ boxes and routes
@@ -452,6 +763,57 @@ def route(start, end, obstacles, width, height, clearance, bounds, bend_cost=1.0
     return None
 
 
+def route_length(points):
+    return sum(sum(abs(a - b) for a, b in zip(p, q)) for p, q in zip(points, points[1:]))
+
+
+def route_many(nets, obstacles, bounds, apart=None, bend_cost=1.0, tries=12, max_nodes=400000):
+    """Routes several runs so that none clashes, and keeps the shortest set found.
+
+    nets: {name: {"start", "end", "width", "height", "clearance", "kind"}}. obstacles: list of boxes.
+    apart: {(kind, kind): gap} between runs of those kinds, in either order; otherwise the larger clearance of the two.
+    One run at a time; a run that finds no way goes first in the next try. Returns (routes, total length, names not routed).
+    """
+    apart = apart or {}
+
+    def gap(a, b):
+        ka, kb = nets[a].get("kind"), nets[b].get("kind")
+        return apart.get((ka, kb), apart.get((kb, ka), max(nets[a]["clearance"], nets[b]["clearance"])))
+
+    def reach(n):
+        return sum(abs(a - b) for a, b in zip(nets[n]["start"], nets[n]["end"]))
+
+    order = sorted(nets, key=lambda n: (-nets[n]["width"] * nets[n]["height"], -reach(n)))
+    best, seen = None, set()
+    for _ in range(tries):
+        if tuple(order) in seen:
+            break
+        seen.add(tuple(order))
+        done, lost = {}, []
+        for n in order:
+            net, walls = nets[n], list(obstacles)
+            for m, pts in done.items():
+                extra = gap(n, m) - net["clearance"]
+                walls += [grow(segment_box(p, q, nets[m]["width"], nets[m]["height"]), extra) for p, q in zip(pts, pts[1:])]
+            path = route(net["start"], net["end"], walls, net["width"], net["height"], net["clearance"], bounds, bend_cost, max_nodes)
+            if path:
+                done[n] = path
+            else:
+                lost.append(n)
+        total = sum(route_length(p) for p in done.values())
+        if best is None or (len(lost), total) < (len(best[2]), best[1]):
+            best = (done, total, lost)
+        if lost:
+            order = lost + [n for n in order if n not in lost]
+        else:
+            # the run that strays furthest from its straight length goes first next time
+            worst = max(order, key=lambda n: route_length(done[n]) - reach(n))
+            if route_length(done[worst]) - reach(worst) <= 1e-9:
+                break
+            order = [worst] + [n for n in order if n != worst]
+    return best
+
+
 def ifc_boxes(path, types=("IfcProduct",)):
     """{GlobalId: (type, name, box)} in metres from an IFC file. Needs ifcopenshell.
 
@@ -487,6 +849,30 @@ def _xml_text(data):
     return text
 
 
+def pdf_pages(path):
+    """Text of each page, with whichever PDF reader the container has."""
+    try:
+        import fitz
+        with fitz.open(path) as doc:
+            return [p.get_text(sort=True) for p in doc]
+    except ImportError:
+        pass
+    try:
+        import subprocess
+        out = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, timeout=300)
+        if out.returncode == 0:
+            return out.stdout.decode("utf-8", "replace").split("\f")[:-1]
+    except FileNotFoundError:
+        pass
+    try:
+        import pdfplumber
+        with pdfplumber.open(path) as doc:
+            return [p.extract_text() or "" for p in doc.pages]
+    except ImportError:
+        from pypdf import PdfReader
+        return [p.extract_text() or "" for p in PdfReader(path).pages]
+
+
 def text_of(path, limit=200000):
     """Best-effort text of a file. Empty when it holds none that can be read here."""
     ext = os.path.splitext(path)[1].lower()
@@ -511,14 +897,7 @@ def text_of(path, limit=200000):
                         break
             return "\n".join(rows)[:limit]
         if ext == ".pdf":
-            try:
-                import fitz
-                with fitz.open(path) as doc:
-                    return "\n".join("## page %d\n%s" % (i + 1, p.get_text()) for i, p in enumerate(doc))[:limit]
-            except ImportError:
-                import subprocess
-                return subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
-                                      timeout=120).stdout.decode("utf-8", "replace")[:limit]
+            return "\n".join("## page %d\n%s" % (i + 1, p) for i, p in enumerate(pdf_pages(path)))[:limit]
         with open(path, "rb") as f:
             data = f.read(limit * 2)
         return "" if b"\0" in data[:8192] else data.decode("utf-8", "replace")[:limit]
@@ -527,11 +906,22 @@ def text_of(path, limit=200000):
 
 
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "site-packages", ".cache"}
-OLD = re.compile(r"supersed|cancel|obsolete|void|withdrawn|old[_ -]?rev|archive|draft", re.I)
-RULE = re.compile(r"read.?me|instruction|requirement|criteria|spec|basis|rule|limit|code|standard|addend|bulletin|"
-                  r"rfi|memo|notes?\b|contract|rubric|brief|scope", re.I)
-MUST = re.compile(r"\b(shall|must|required|minimum|maximum|at least|at most|no more than|not exceed|not less|"
-                  r"prohibit|only if|within \d|clearance|hard (gate|limit)|reject)\b", re.I)
+PICTURES = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp")
+NO_TEXT = PICTURES + (".ifc", ".dwg", ".zip", ".gz", ".db", ".sqlite", ".pyc", ".so", ".woff", ".woff2", ".ttf", ".mp4")
+OLD_NAME = re.compile(r"supersed|cancel|obsolete|void|withdrawn|old[_ -]?rev|archive|draft|not[_ -]?issued", re.I)
+# a document that says so of itself, near its top
+OLD_SELF = re.compile(r"\b(superseded|supersedes?d? by|cancelled|canceled|withdrawn|void|draft|not for construction|"
+                      r"for information only|preliminary|not issued|not adopted|replaced by)\b", re.I)
+RULE = re.compile(r"read.?me|task|instruction|requirement|criteria|spec|basis|rule|limit|code|standard|addend|bulletin|"
+                  r"rfi|memo|notes?\b|contract|rubric|brief|scope|transmittal", re.I)
+MUST = re.compile(r"\b(shall|must|required|requires?|minimum|maximum|at least|at most|no more than|no less than|not exceed|"
+                  r"exceeds?|not less|prohibit\w*|only if|within \d|clearance|limit(?:ed)?|reject\w*|not permitted|"
+                  r"may not|governs?|takes? precedence|supersedes?)\b", re.I)
+DOC_NO = re.compile(r"\b(?:doc(?:ument)?|drawing|dwg|spec(?:ification)?|sheet|report|memo(?:randum)?)\s*(?:no|number|#)?\.?\s*[:#]?\s*"
+                    r"([A-Z0-9][A-Z0-9./-]*\d[A-Z0-9./-]*)", re.I)
+REVISION = re.compile(r"\brev(?:ision)?\.?\s*[:#]?\s*([0-9]{1,2}|[A-Z][0-9]?)\b", re.I)
+DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}|\d{1,2} (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d{4}|"
+                  r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d{1,2},? \d{4})\b", re.I)
 
 
 def files_under(roots):
@@ -545,43 +935,196 @@ def files_under(roots):
                 yield os.path.join(d, n)
 
 
-def recon(roots, max_files=400, max_rules=60):
-    """Map of the project: every file, which look out of date, where the rules are."""
-    files = [p for p in files_under(roots) if os.path.isfile(p) and not os.path.islink(p)]
-    out = ["FILES (%d)" % len(files)]
-    for p in files[:max_files]:
-        mark = "  [name suggests out of date]" if OLD.search(p) else ""
-        out.append("%9d  %s%s" % (os.path.getsize(p), p, mark))
-    if len(files) > max_files:
-        out.append("... %d more" % (len(files) - max_files))
-    rules, old = [], []
-    for p in files[:max_files]:
-        ext = os.path.splitext(p)[1].lower()
-        if os.path.getsize(p) > 30_000_000 or ext in (".png", ".jpg", ".jpeg", ".ifc", ".dxf", ".dwg", ".zip", ".py"):
+def _parts(path):
+    """[(label, text)] of a document: pages of a PDF, sheets of a workbook, otherwise one part."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return [("p%d" % (i + 1), x) for i, x in enumerate(pdf_pages(path))]
+    text = text_of(path, 3_000_000)
+    if ext in (".xlsx", ".xlsm"):
+        out = [x.split("\n", 1) for x in text.split("## sheet ")[1:]]
+        return [("sheet " + x[0], x[1] if len(x) > 1 else "") for x in out]
+    return [("", text)]
+
+
+def _sentences(text):
+    """Sentences and list lines, with wrapped lines joined."""
+    text = re.sub(r"-\n(?=[a-z])", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"(?<![.:;|])\n(?=[a-z0-9(])", " ", text)
+    for line in text.split("\n"):
+        for s in re.split(r"(?<=[.;])\s+(?=[A-Z(])", line.strip()):
+            if s:
+                yield s
+
+
+def intake(roots, store, max_files=1500):
+    """Reads every file once. Saves the text in store/text, and returns one record for each document."""
+    os.makedirs(os.path.join(store, "text"), exist_ok=True)
+    docs, rules = [], []
+    for p in files_under(roots):
+        if len(docs) >= max_files:
+            break
+        if os.path.islink(p) or not os.path.isfile(p):
             continue
-        text = text_of(p, 60000)
-        hits = len(MUST.findall(text))
-        if hits:
-            rules.append((hits * (3 if RULE.search(os.path.basename(p)) else 1), hits, p))
-        m = re.search(r".{0,60}\b(superseded|supersedes|cancelled|withdrawn|replaced by|void)\b.{0,80}", text, re.I)
-        if m:
-            old.append("%s: ...%s..." % (p, " ".join(m.group(0).split())))
-    if rules:
-        out.append("\nFILES WITH THE MOST REQUIREMENT WORDS (read these in full)")
-        out += ["%4d  %s" % (h, p) for _, h, p in sorted(rules, reverse=True)[:25]]
-    if old:
-        out.append("\nMENTIONS OF REPLACED OR CANCELLED DOCUMENTS (check which version governs)")
-        out += old[:25]
+        ext, size = os.path.splitext(p)[1].lower(), os.path.getsize(p)
+        doc = {"path": p, "bytes": size, "kind": ext.lstrip("."), "parts": 1, "words": 0, "look": [], "flags": []}
+        docs.append(doc)
+        if OLD_NAME.search(p):
+            doc["flags"].append("name or folder suggests it is out of date")
+        if ext in PICTURES:
+            doc["look"] = ["whole"]
+            continue
+        if ext in NO_TEXT or size > 80_000_000:
+            continue
+        try:
+            parts = _parts(p)
+        except Exception as exc:
+            doc["flags"].append("could not be read: %s" % type(exc).__name__)
+            continue
+        parts = [(a, b if isinstance(b, str) else "") for a, b in parts]
+        doc["parts"], doc["words"] = len(parts), sum(len(b.split()) for _, b in parts)
+        if ext == ".pdf":
+            doc["look"] = [a for a, b in parts if len(b.split()) < 25]
+        if not doc["words"]:
+            continue
+        name = "%03d_%s.txt" % (len(docs), re.sub(r"[^A-Za-z0-9.-]+", "_", os.path.basename(p))[:60])
+        doc["text"] = os.path.join(store, "text", name)
+        with open(doc["text"], "w", encoding="utf-8") as f:
+            f.write("# %s\n" % p)
+            for a, b in parts:
+                f.write(("\n=== %s ===\n" % a if a else "") + b + "\n")
+        prose = ext in (".pdf", ".docx", ".md", ".txt", ".html", ".eml", ".rtf", ".htm")
+        if prose:
+            top = parts[0][1][:2500]
+            for key, rx in (("number", DOC_NO), ("revision", REVISION), ("date", DATE)):
+                m = rx.search(top)
+                if m:
+                    doc[key] = m.group(1)
+            m = OLD_SELF.search(top[:1200])
+            if m:
+                doc["flags"].append("its first page says: ..." + " ".join(top[max(0, m.start() - 50):m.end() + 70].split()) + "...")
+        if prose or RULE.search(os.path.basename(p)):
+            for a, b in parts:
+                for s in _sentences(b):
+                    hits = len(MUST.findall(s))
+                    if hits and 20 <= len(s):
+                        worth = hits + (2 if re.search(r"\d", s) else 0) + (1 if RULE.search(os.path.basename(p)) else 0)
+                        worth -= 4 if doc["flags"] else 0
+                        rules.append((len(docs) - 1, a, s, worth))
+    with open(os.path.join(store, "docs.json"), "w") as f:
+        json.dump(docs, f, indent=1)
+    with open(os.path.join(store, "rules.txt"), "w", encoding="utf-8") as f:
+        last = None
+        for d, a, s, _ in rules:
+            if d != last:
+                f.write("\n# %s%s\n" % (docs[d]["path"], "  [" + "; ".join(docs[d]["flags"]) + "]" if docs[d]["flags"] else ""))
+                last = d
+            f.write("[%s] %s\n" % (a or "-", s))
+    return docs, rules
+
+
+LIBRARIES = ("numpy", "scipy", "pandas", "openpyxl", "docx", "fitz", "pdfplumber", "pypdf", "ezdxf", "shapely", "ifcopenshell",
+             "matplotlib", "reportlab", "PIL", "pulp", "ortools", "networkx", "cv2", "pytesseract")
+
+
+def overview(docs, rules, store, room=24000):
+    """What the engineer is shown before the first move: the files, what needs eyes, and the rule sentences."""
+    base = os.path.commonpath([os.path.dirname(d["path"]) for d in docs]) if docs else "."
+    out = ["FILES (%d), under %s" % (len(docs), base)]
+    small = {}
+    for d in docs:
+        rel = os.path.relpath(d["path"], base)
+        if not d["words"] and not d["look"] and len(docs) > 120:
+            small[os.path.dirname(rel)] = small.get(os.path.dirname(rel), 0) + 1
+            continue
+        bits = ["%d %s" % (d["parts"], "pages" if d["kind"] == "pdf" else "sheets")] if d["parts"] > 1 else []
+        bits += ["%d words" % d["words"]] if d["words"] else ["%d KB" % (d["bytes"] // 1024)]
+        bits += ["%s %s" % (k, d[k]) for k in ("number", "revision", "date") if d.get(k)]
+        if d["look"]:
+            bits.append("LOOK AT " + (", ".join(d["look"][:12]) + (" and more" if len(d["look"]) > 12 else "")))
+        out.append("- %s (%s)%s" % (rel, ", ".join(bits), "  !! " + "; ".join(d["flags"]) if d["flags"] else ""))
+    out += ["- %s: %d other files" % (k or ".", v) for k, v in sorted(small.items())]
+    text = "\n".join(out)
+    if len(text) > room * 0.6:
+        text = text[:int(room * 0.6)] + "\n... the whole list is in %s/docs.json" % store
     have = []
-    for mod in ("numpy", "scipy", "pandas", "openpyxl", "docx", "fitz", "pypdf", "ezdxf", "shapely", "ifcopenshell",
-                "matplotlib", "reportlab", "PIL", "pulp", "ortools"):
+    for mod in LIBRARIES:
         try:
             __import__(mod)
             have.append(mod)
         except Exception:
             pass
-    out.append("\nPYTHON LIBRARIES HERE: " + (", ".join(have) or "standard library only"))
-    return "\n".join(out)
+    text += "\n\nPYTHON LIBRARIES HERE: " + (", ".join(have) or "standard library only")
+    text += ("\n\nEvery readable page is saved as text: grep -n 'words' %s/text/*.txt. LOOK AT marks pages with almost no text "
+             "(drawings or scans): see them with view_page." % store)
+    left = room - len(text) - 300
+    if rules and left > 1500:
+        shown, used = set(), 0
+        for n in sorted(range(len(rules)), key=lambda n: (-rules[n][3], n)):
+            size = min(len(rules[n][2]), 320) + 12
+            if used + size > left:
+                continue
+            shown.add(n)
+            used += size
+            if left - used < 60:
+                break
+        lines, last = [], None
+        for n in sorted(shown):
+            d, a, s, _ = rules[n]
+            if d != last:
+                lines.append("# " + os.path.relpath(docs[d]["path"], base) + ("  !! may be out of date" if docs[d]["flags"] else ""))
+                last = d
+            lines.append("[%s] %s" % (a or "-", s[:320] + ("..." if len(s) > 320 else "")))
+        text += ("\n\nRULE SENTENCES found by a program (%d of %d shown; all are in %s/rules.txt). It misses tables, drawings and "
+                 "scans, and it cannot tell which document governs:\n" % (len(shown), len(rules), store)) + "\n".join(lines)
+    return text
+
+
+def _plain(s):
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-").replace("\u2019", "'").replace("\u00ad", "")
+    return re.sub(r"[^a-z0-9.%/+-]+", " ", s.lower()).strip()
+
+
+def source_check(store, document, quote, value=""):
+    """Is the quoted rule in the document it is said to come from? Returns (state, words): ok, missing, picture or unknown."""
+    try:
+        with open(os.path.join(store, "docs.json")) as f:
+            docs = json.load(f)
+    except (OSError, ValueError):
+        return "unknown", "no document list"
+    want = _plain(os.path.basename(str(document)))
+    near = [d for d in docs if want and want in _plain(os.path.basename(d["path"]))]
+    near = near or [d for d in docs if d.get("number") and _plain(d["number"]) and _plain(d["number"]) in _plain(str(document))]
+    near = near or [d for d in docs if want and os.path.splitext(_plain(os.path.basename(d["path"])))[0] in want]
+    if not near:
+        return "missing", "no file matches the document %r" % document
+    flags = [x for d in near for x in d["flags"]]
+    note = "; warning: %s" % flags[0] if flags and all(d["flags"] for d in near) else ""
+    if not quote:
+        return ("unknown", "no quote given" + note)
+    words = _plain(quote)
+    for d in near:
+        if d.get("text"):
+            with open(d["text"], encoding="utf-8") as f:
+                body = _plain(f.read())
+            if words in body or words.replace(" ", "") in body.replace(" ", ""):
+                number = re.findall(r"\d+(?:\.\d+)?", str(value or ""))
+                if number and not any(re.search(r"(?<![\d.])%s(?![\d])" % re.escape(n), body) for n in number):
+                    return "missing", "the quote is there, but the number %s is nowhere in the document%s" % (number[0], note)
+                return "ok", "found in %s%s" % (os.path.basename(d["path"]), note)
+    if any(d["look"] for d in near):
+        return "picture", "not in the text, but the document has pages that are pictures: look at them" + note
+    return "missing", "these words are not in %s%s" % (os.path.basename(near[0]["path"]), note)
+
+
+def limits(store="/tmp/limitbook"):
+    """The recorded limits as a list of dicts, for writing a compliance matrix or constraint register from them.
+
+    Keys: id, must, document, clause, value, unit, applies_to, hard, quote, ok.
+    """
+    with open(os.path.join(store, "limits.json"), encoding="utf-8") as f:
+        return json.load(f)
 
 
 PLACEHOLDER = re.compile(r"\[(?:TBD|TODO|XX+|insert[^\]]*|name|date|option [^\]]*)\]|\bTBD\b|\bTODO\b|lorem ipsum|"
@@ -627,6 +1170,17 @@ def audit(path):
                 if not z.namelist():
                     bad.append("is an empty archive")
                 notes.append("holds: " + ", ".join(z.namelist()[:40]))
+                names = [n for n in z.namelist() if not n.endswith("/")]
+                if not first and len(names) <= 300 and sum(i.file_size for i in z.infolist()) < 300_000_000:
+                    import tempfile
+                    with tempfile.TemporaryDirectory() as tmp:
+                        for n in names:
+                            if n.startswith("/") or ".." in n.split("/"):
+                                bad.append("holds an unsafe path %s" % n)
+                                continue
+                            b, more = audit(z.extract(n, tmp))
+                            bad += ["%s: %s" % (n, x) for x in b]
+                            notes += ["%s: %s" % (n, x) for x in more]
         elif ext in (".xlsx", ".xlsm"):
             import openpyxl
             shown, raw = openpyxl.load_workbook(path, data_only=True), openpyxl.load_workbook(path)
@@ -678,11 +1232,31 @@ def audit(path):
     return bad[:30], notes[:30]
 
 
+def _render_plain(path, page, out, crop):
+    """One PDF page without PyMuPDF: pypdfium2, or poppler's pdftoppm."""
+    import subprocess
+    import tempfile
+    dpi = 300 if crop else 150
+    with tempfile.TemporaryDirectory() as tmp:
+        big = os.path.join(tmp, "p.png")
+        try:
+            import pypdfium2
+            pypdfium2.PdfDocument(path)[page - 1].render(scale=dpi / 72.0).to_pil().save(big)
+        except ImportError:
+            subprocess.run(["pdftoppm", "-png", "-r", str(dpi), "-f", str(page), "-l", str(page), "-singlefile", path, big[:-4]],
+                           check=True, timeout=300)
+        render(big, 1, out, crop=crop)
+    return "page %d" % page
+
+
 def render(path, page, out, dpi=130, crop=None):
     """One page of a PDF (from 1), or an image, as a PNG no wider than 1800 px. crop: shares x0,y0,x1,y1."""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
-        import fitz
+        try:
+            import fitz
+        except ImportError:
+            return _render_plain(path, page, out, crop)
         with fitz.open(path) as doc:
             p = doc[page - 1]
             r = p.rect
@@ -707,8 +1281,28 @@ def render(path, page, out, dpi=130, crop=None):
 
 def main(argv):
     cmd, args = argv[0], argv[1:]
-    if cmd == "recon":
-        print(recon(args))
+    if cmd == "intake":
+        docs, rules = intake(args[1:], args[0])
+        view = overview(docs, rules, args[0])
+        print(view)
+        have = view.partition("PYTHON LIBRARIES HERE: ")[2].split("\n")[0].split(", ")
+        pdf, seen = next((d for d in docs if d["kind"] == "pdf"), None), -1
+        if pdf:
+            try:
+                render(pdf["path"], 1, os.path.join(args[0], "work", "try.png"))
+                seen = 1
+            except Exception:
+                seen = 0
+        print("COUNTS " + json.dumps({
+            "can_see_pdf": seen, "overview_chars": len(view), "pdfs": sum(1 for d in docs if d["kind"] == "pdf"),
+            "words": sum(d["words"] for d in docs), **{"lib_" + m.lower(): int(m in have) for m in LIBRARIES},
+            "docs": len(docs), "docs_read": sum(1 for d in docs if d["words"]),
+                                      "pages_to_look": sum(len(d["look"]) for d in docs), "rule_sentences": len(rules),
+                                      "docs_flagged": sum(1 for d in docs if d["flags"]),
+                                      "docs_broken": sum(1 for d in docs if any("could not" in x for x in d["flags"]))}))
+    elif cmd == "sources":
+        with open(args[1], encoding="utf-8") as f:
+            print(json.dumps([source_check(args[0], *row) for row in json.load(f)]))
     elif cmd == "audit":
         report = {}
         for p in args:
