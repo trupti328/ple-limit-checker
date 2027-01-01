@@ -1,0 +1,107 @@
+name: Practice tasks
+# Runs chosen practice tasks with Gemini Helium. This spends money on the Gemini key's prepaid credit.
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: Task ids, comma-separated
+        required: true
+        default: data-center-site-model
+      limits:
+        description: "1: limit list on. 0: off, to measure what it adds"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      max_usd:
+        description: Most that one task may spend, in dollars
+        default: "4"
+permissions:
+  contents: read
+concurrency:
+  group: practice
+  cancel-in-progress: false
+env:
+  PLE_REV: 40357c967e22240509792623c54ffd4a61e044d3
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tasks: ${{ steps.list.outputs.tasks }}
+    steps:
+      - id: list
+        env:
+          TASKS: ${{ inputs.tasks }}
+        run: python3 -c "import json,os,re;print('tasks='+json.dumps([t for t in re.split(r'[,\s]+',os.environ['TASKS']) if re.fullmatch(r'[a-z0-9-]+',t)]))" >> "$GITHUB_OUTPUT"
+  task:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: entry, fetch-depth: 0, persist-credentials: false}
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af > /dev/null
+          sudo fallocate -l 12G /swap-ple && sudo chmod 600 /swap-ple && sudo mkswap /swap-ple > /dev/null && sudo swapon /swap-ple
+          free -g; df -h /
+      - name: Get Google's kit
+        run: |
+          git clone -q https://github.com/google-research/ple.git ple
+          git -C ple checkout -q "$PLE_REV"
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+      - name: Set the run's limits
+        working-directory: entry
+        env:
+          LIMITS: ${{ inputs.limits }}
+          MAX_USD: ${{ inputs.max_usd }}
+        run: |
+          [[ "$LIMITS" =~ ^[01]$ && "$MAX_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+          # unchanged values leave the file as committed, so the result matches the commit
+          sed -i "s/^  LIMITS: .*/  LIMITS: \"$LIMITS\"/; s/^  MAX_TASK_USD: .*/  MAX_TASK_USD: \"$MAX_USD\"/" submission.yaml
+          git diff --stat; cat submission.yaml
+      - name: Start the model proxy
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          test -n "$GEMINI_API_KEY" || { echo "::error::the GEMINI_API_KEY secret is not set"; exit 1; }
+          export MODEL_PROXY_KEY=$(openssl rand -hex 24)
+          echo "::add-mask::$MODEL_PROXY_KEY"
+          echo "$MODEL_PROXY_KEY" > "$RUNNER_TEMP/proxy.key"
+          mkdir proxy && cp entry/tools/aistudio_proxy.yaml ple/kit/model_proxy/effort_default.py proxy/
+          uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config proxy/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
+          for _ in $(seq 90); do curl -sf http://localhost:4000/health/liveliness > /dev/null && exit 0; sleep 2; done
+          tail -n 30 proxy.log; exit 1
+      - name: Run and score the task
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          TASK: ${{ matrix.task }}
+        run: |
+          test -n "$HF_TOKEN" || { echo "::error::the HF_TOKEN secret is not set"; exit 1; }
+          export MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key")
+          export JUDGE_MODEL=gemini-helium
+          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export
+      - name: Collect the result
+        if: always()
+        run: |
+          mkdir -p result
+          run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
+          [ -n "$run" ] && cp "$run"/results.json result/ 2>/dev/null || true
+          [ -n "$run" ] && cp -r "$run"/artifacts result/ 2>/dev/null || true
+          df -h / ; free -g
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.task }}-${{ github.run_id }}
+          path: result/
+          if-no-files-found: warn
+          include-hidden-files: true
