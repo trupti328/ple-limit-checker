@@ -23,10 +23,14 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 | `tests/` | Free tests with a pretend model |
 | `.github/workflows/` | Free tests on every push, and practice tasks on request |
 
+## What is not here
+
+The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores: the full result leaves the runner encrypted. `tools/check_public.py` fails the build if practice data is ever committed.
+
 ## Scores
 
 None yet. Practice results will be listed here with the model, judge, cost and number of runs.
 
 ## Licence and credit
 
-Apache-2.0. `core.py` is `sample_submissions/custom-openai/serve.py` and `taskbridge.py` is `sample_submissions/taskbridge.py` from [google-research/ple](https://github.com/google-research/ple).
+Apache-2.0. `core.py` is `sample_submissions/custom-openai/serve.py` and `taskbridge.py` is `sample_submissions/taskbridge.py` from [google-research/ple](https://github.com/google-research/ple). Everything else was written for this entry, with the help of an AI coding assistant.

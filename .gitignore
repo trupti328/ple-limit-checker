@@ -3,3 +3,10 @@ __pycache__/
 .venv/
 *.env
 runs/
+# contest practice data and results never belong in this public repository
+tasks/
+result/
+full/
+trajectory.json
+.apps_data/
+*-private.pem

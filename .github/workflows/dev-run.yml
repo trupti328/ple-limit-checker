@@ -1,5 +1,7 @@
 name: Practice tasks
 # Runs chosen practice tasks with Gemini Helium. This spends money on the Gemini key's prepaid credit.
+# This page and its downloads are public, and the contest's practice data must not be. So every step that
+# touches a task writes to a file, and only scores.json leaves the runner unlocked (tools/pack_result.py).
 on:
   workflow_dispatch:
     inputs:
@@ -79,7 +81,7 @@ jobs:
           uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
             --config proxy/aistudio_proxy.yaml --host 0.0.0.0 --port 4000 > proxy.log 2>&1 &
           for _ in $(seq 90); do curl -sf http://localhost:4000/health/liveliness > /dev/null && exit 0; sleep 2; done
-          tail -n 30 proxy.log; exit 1
+          echo "::error::the model proxy did not start; see the locked result"; exit 1
       - name: Run and score the task
         working-directory: ple
         env:
@@ -89,19 +91,26 @@ jobs:
           test -n "$HF_TOKEN" || { echo "::error::the HF_TOKEN secret is not set"; exit 1; }
           export MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key")
           export JUDGE_MODEL=gemini-helium
-          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export
-      - name: Collect the result
+          uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export \
+            > ../run.log 2>&1 || { echo "::error::the run ended with an error; see the locked result"; exit 1; }
+      - name: Keep the score public and lock the rest
         if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          mkdir -p result
+          export MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key" 2>/dev/null)
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
-          [ -n "$run" ] && cp "$run"/results.json result/ 2>/dev/null || true
-          [ -n "$run" ] && cp -r "$run"/artifacts result/ 2>/dev/null || true
-          df -h / ; free -g
+          python3 entry/tools/pack_result.py "$run" result run.log proxy.log 2> /dev/null
+          df -h / | tail -n 1; free -g | tail -n 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: result-${{ matrix.task }}-${{ github.run_id }}
-          path: result/
+          # named one by one, so nothing else can slip in
+          path: |
+            result/scores.json
+            result/full.tar.gz.enc
+            result/full.key.enc
           if-no-files-found: warn
-          include-hidden-files: true
+          retention-days: 7
