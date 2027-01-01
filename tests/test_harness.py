@@ -1,0 +1,179 @@
+"""Runs the whole agent against a pretend model and a pretend evaluator. No key, no cost."""
+import asyncio, base64, json, os, pathlib, shutil, subprocess, sys, tempfile, threading, unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+SCRIPT = {"policy": None, "calls": []}
+
+
+class Model(BaseHTTPRequestHandler):
+  """Speaks streamed Chat Completions; SCRIPT['policy'] decides each reply."""
+
+  def log_message(self, *a):
+    pass
+
+  def do_POST(self):
+    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+    SCRIPT["calls"].append(body)
+    made = SCRIPT["policy"](body)
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream")
+    self.end_headers()
+    if isinstance(made, str):
+      delta, why = {"content": made}, "stop"
+    else:
+      delta, why = {"tool_calls": [
+          {"index": i, "id": f"c{len(SCRIPT['calls'])}_{i}", "type": "function",
+           "function": {"name": n, "arguments": json.dumps(a)}} for i, (n, a) in enumerate(made)]}, "tool_calls"
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}
+    for c in ({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+              {"choices": [{"index": 0, "delta": {}, "finish_reason": why}]}, {"choices": [], "usage": usage}):
+      c.update(id="x", object="chat.completion.chunk", created=0, model="m")
+      self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+    self.wfile.write(b"data: [DONE]\n\n")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+os.environ.update(MODEL_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1", MODEL_API_KEY="x", MODEL_NAME="gemini-helium")
+for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+  os.environ.pop(name, None)
+import harness  # noqa: E402
+import taskbridge  # noqa: E402
+
+
+class Session(taskbridge.Session):
+  """Carries out requests on this machine instead of sending them to an evaluator."""
+
+  def __init__(self, instruction, workdir, seconds=3600):
+    super().__init__(None, {"instruction": instruction, "workdir": workdir,
+                            "limits": {"agent_timeout_sec": seconds, "exec_timeout_sec": 600}})
+    self.logs = []
+
+  async def send(self, message):
+    if message.get("type") == "log":
+      self.logs.append(message["text"])
+
+  async def request(self, kind, **f):
+    if kind == "exec":
+      p = await asyncio.to_thread(subprocess.run, ["bash", "-c", f["command"]], cwd=self.workdir,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=f["timeout_sec"])
+      return {"exit_code": p.returncode, "output": p.stdout.decode("utf-8", "replace"), "timed_out": False}
+    path = pathlib.Path(f["path"])
+    if kind == "write_file":
+      path.parent.mkdir(parents=True, exist_ok=True)
+      with open(path, "ab" if f.get("append") else "wb") as out:
+        out.write(base64.b64decode(f["content_b64"]))
+      return {"ok": True, "size": path.stat().st_size}
+    if not path.is_file():
+      return {"ok": False, "error": f"{path}: no such file"}
+    data = path.read_bytes()
+    return {"ok": True, "content_b64": base64.b64encode(data).decode(), "size": len(data), "truncated": False}
+
+
+CHECK = "import json\nv = json.load(open('{d}/output/answer.json'))['psf']\nprint('value', v, 'limit 40')\nraise SystemExit(v > 40)\n"
+
+
+class Whole(unittest.TestCase):
+  def setUp(self):
+    self.d = tempfile.mkdtemp()
+    (pathlib.Path(self.d) / "criteria.md").write_text("Load must not exceed 40 psf.")
+    shutil.rmtree(harness.BOX, ignore_errors=True)
+    SCRIPT["calls"].clear()
+    self.task = f"Work out the load. Write {self.d}/output/answer.json with the key psf."
+
+  def tearDown(self):
+    shutil.rmtree(self.d, ignore_errors=True)
+
+  def go(self, steps, reader=None, seconds=3600):
+    """steps: replies in order. reader: replies for the second engineer."""
+    main, second = iter(steps), iter(reader or ['{"problems": [], "limits_seen": []}'])
+
+    def policy(body):
+      system = body["messages"][0]["content"]
+      return next(second if "checking someone else's" in system else main)
+
+    SCRIPT["policy"] = policy
+    self.session = Session(self.task, self.d, seconds)
+    return asyncio.run(harness.solve(self.session))
+
+  def write(self, psf):
+    return [("write_file", {"path": f"{self.d}/output/answer.json", "content": json.dumps({"psf": psf})})]
+
+  def finish(self, words="Done."):
+    return [("finish", {"deliverables": [f"{self.d}/output/answer.json"], "summary": words})]
+
+  def limit(self):
+    return [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "source": "criteria.md"}]}),
+            ("set_check", {"id": "load", "program": CHECK.format(d=self.d)})]
+
+  def answer(self):
+    return json.loads(pathlib.Path(self.d, "output/answer.json").read_text())["psf"]
+
+  def told(self):
+    """Everything the model was shown."""
+    return json.dumps([c["messages"] for c in SCRIPT["calls"]])
+
+  def test_broken_limit_is_sent_back(self):
+    out = self.go([self.write(55), self.limit(), self.finish(), self.write(39), self.finish("Load is 39 psf.")])
+    self.assertEqual((out, self.answer()), ("Load is 39 psf.", 39))
+    self.assertIn("Not accepted yet", self.told())
+    self.assertIn("value 55 limit 40", self.told())
+    self.assertIn("criteria.md", SCRIPT["calls"][0]["messages"][1]["content"])
+
+  def test_second_engineer_problem_comes_back_once(self):
+    found = '{"problems": [{"what": "load is rounded up", "where": "answer.json", "evidence": "38.6", "hard_limit": false}]}'
+    out = self.go([self.write(39), self.limit(), self.finish(), self.write(38.6), self.finish("38.6")],
+                  ["Here it is:\n```json\n" + found + "\n```"])
+    self.assertEqual((out, self.answer()), ("38.6", 38.6))
+    self.assertIn("load is rounded up", self.told())
+
+  def test_second_engineer_cannot_change_the_work(self):
+    spoil = [("bash", {"command": f"echo '{{\"psf\": 1}}' > {self.d}/output/answer.json"})]
+    self.go([self.write(39), self.limit(), self.finish()], [spoil, '{"problems": []}'])
+    self.assertEqual(self.answer(), 39)
+    tools = [t["function"]["name"] for c in SCRIPT["calls"] if "checking someone" in c["messages"][0]["content"]
+             for t in c["tools"]]
+    self.assertNotIn("write_file", tools)
+
+  def test_later_edit_that_breaks_a_limit_is_undone(self):
+    found = '{"problems": [{"what": "check it", "where": "x", "evidence": "y", "hard_limit": true}]}'
+    self.go([self.write(39), self.limit(), self.finish(), self.write(90)] + [self.finish()] * 6, [found])
+    self.assertEqual(self.answer(), 39)
+
+  def test_missing_file_is_sent_back(self):
+    self.go([self.limit(), [("finish", {"deliverables": [], "summary": "x"})], self.write(30), self.finish()])
+    self.assertIn("answer.json does not exist", self.told())
+    self.assertEqual(self.answer(), 30)
+
+  def test_changed_limit_needs_a_new_check(self):
+    change = [("record_limits", {"limits": [{"id": "load", "must": "load <= 30 psf", "source": "addendum"}]})]
+    self.go([self.write(39), self.limit(), change, self.finish(), self.limit(), self.finish()])
+    self.assertIn("NO CHECK YET  load: load <= 30 psf", self.told())
+
+  def test_model_that_never_uses_finish_still_ends(self):
+    out = self.go([self.write(20), self.limit(), "All done: 20 psf.", "All done: 20 psf.", "All done: 20 psf."])
+    self.assertEqual(out, "All done: 20 psf.")
+
+  def test_stubborn_model_still_ends(self):
+    out = self.go([self.write(99), self.limit()] + [self.finish("cannot meet it")] * 9)
+    self.assertEqual(out, "cannot meet it")
+
+  def test_out_of_time_still_answers(self):
+    out = self.go(["Wrote nothing in time."], seconds=0.0001 + 8)
+    self.assertTrue(isinstance(out, str))
+
+  def test_picture(self):
+    try:
+      from PIL import Image
+    except ImportError:
+      self.skipTest("no Pillow")
+    Image.new("RGB", (300, 200), "white").save(f"{self.d}/plan.png")
+    self.go([[("view_page", {"path": "plan.png", "crop": "0,0,0.5,0.5"})], self.write(20), self.limit(), self.finish()])
+    self.assertTrue(any(isinstance(m["content"], list) and m["content"][1]["type"] == "image_url"
+                        for m in SCRIPT["calls"][1]["messages"]))
+
+
+if __name__ == "__main__":
+  unittest.main()
