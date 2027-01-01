@@ -28,6 +28,8 @@ jobs:
         run: |
           uv venv -q --python 3.12 "$RUNNER_TEMP/venv"
           uv pip install -q --python "$RUNNER_TEMP/venv/bin/python" -r requirements.txt pillow
+          # the pretend task container runs plain python3, so that must find Pillow too
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
           PYTHONDONTWRITEBYTECODE=1 "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests
       - name: Google's kit check with a pretend model
         run: |
