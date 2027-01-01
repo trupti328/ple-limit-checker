@@ -9,6 +9,7 @@ Usage: pack_result.py RUN_DIR CAP_USD [LOG ...]     prints SCORES, METRIC, LEDGE
 
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -18,7 +19,22 @@ WORD = re.compile(r"[a-z0-9][a-z0-9 _-]{0,40}")
 COUNTER = re.compile(r"[a-z][a-z0-9_]{1,30}")
 METRIC = re.compile(r"METRIC (\{[^{}\n]{2,2000}\})")
 ERROR = re.compile(r"\b([A-Z][A-Za-z]{2,40}(?:Error|Exception|Timeout))\b")
-JUDGE_RESERVE = 0.25  # dollars set aside for a marking model, which the harness cannot see
+JUDGE_RESERVE = 0.25  # dollars set aside for the marking model when the proxy's own count is missing
+PRICES = (1.5, 7.5, 0.075)  # gemini-helium, dollars per million tokens: input, output, cached input
+
+
+def proxy_usd(path: str | None) -> tuple[float, int]:
+    """What every call through the proxy cost, the marking model's included (tools/spend_log.py), and how many."""
+    total, calls = 0.0, 0
+    for line in pathlib.Path(path).read_text().splitlines() if path and pathlib.Path(path).is_file() else []:
+        try:
+            row = json.loads(line)
+            out = max(row["output"], row["total"] - row["input"])  # thinking is sometimes only in the total
+            total += ((row["input"] - row["cached"]) * PRICES[0] + out * PRICES[1] + row["cached"] * PRICES[2]) / 1e6
+            calls += 1
+        except (ValueError, KeyError, TypeError):
+            continue
+    return total, calls
 
 
 def number(value) -> bool:
@@ -77,11 +93,18 @@ def main(run: str, cap: str, *logs: str) -> None:
             count[k] = max(count.get(k, v), v)
         for k, v in error_names(text).items():
             errors[k] = errors.get(k, 0) + v
+    everything, calls = proxy_usd(os.environ.get("SPEND_LOG"))
+    count.update(all_usd=round(everything, 4), all_calls=calls)
     print("METRIC " + json.dumps(count))
     print("ERRORS " + json.dumps(errors))
     if float(cap) > 0:
         # with no counter to go by, the whole limit is taken as spent
-        spent = count["usd"] * 1.05 + JUDGE_RESERVE if "usd" in count else float(cap) + JUDGE_RESERVE
+        if "usd" not in count:
+            spent = float(cap) + JUDGE_RESERVE
+        elif everything >= 0.9 * count["usd"] > 0:
+            spent = everything * 1.05
+        else:
+            spent = count["usd"] * 1.05 + JUDGE_RESERVE
         print(f"LEDGER {spent:.2f}")
 
 

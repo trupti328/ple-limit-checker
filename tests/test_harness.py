@@ -92,6 +92,8 @@ class Whole(unittest.TestCase):
 
     def policy(body):
       system = body["messages"][0]["content"]
+      if body["messages"][-1]["content"] == harness.core.SUMMARY_PROMPT:
+        return "Notes: the load is worked out."
       return next(second if "checking someone else's" in system else main)
 
     SCRIPT["policy"] = policy
@@ -159,7 +161,8 @@ class Whole(unittest.TestCase):
 
   def test_stubborn_model_still_ends(self):
     out = self.go([self.write(99), self.limit()] + [self.finish("cannot meet it")] * 9)
-    self.assertEqual(out, "cannot meet it")
+    self.assertEqual(out, "cannot meet it\n\nNot shown to be met:\n- load <= 40 psf [criteria.md]")
+    self.assertIn("This is the last round", self.told())
 
   def test_out_of_time_still_answers(self):
     out = self.go(["Wrote nothing in time."], seconds=0.0001 + 8)
@@ -177,6 +180,71 @@ class Whole(unittest.TestCase):
     self.assertEqual(self.answer(), 20)
     saved = json.loads(pathlib.Path(harness.BOX, "limits.json").read_text())
     self.assertEqual([(r["id"], r["ok"]) for r in saved], [("load", True), ("floor", True)])
+
+  def test_check_that_only_says_ok_is_refused(self):
+    empty = [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "document": "criteria.md"}]}),
+             ("set_check", {"ids": ["load"], "program": "print('ok')"})]
+    self.go([self.write(99), empty, self.finish(), self.write(39), self.limit(), self.finish("39")])
+    self.assertIn("passes even when the deliverable is missing", self.told())
+    self.assertEqual(self.answer(), 39)
+
+  def test_constant_pass_beside_a_real_check_is_refused(self):
+    both = [("record_limits", {"limits": [{"id": "load", "must": "a", "document": "criteria.md"}, {"id": "b", "must": "b", "document": "criteria.md"}]}),
+            ("set_check", {"ids": ["load", "b"], "program": f"print('b PASS 1 1')\nimport json\nv = json.load(open('{self.d}/output/answer.json'))['psf']\nprint('load PASS', v)"})]
+    self.go([self.write(5), both] + [self.finish("x")] * 9)
+    self.assertIn("FAIL  b: b", self.told())
+    self.assertNotIn("FAIL  load", self.told())
+
+  def test_words_must_be_in_the_deliverable(self):
+    said = lambda words: [("explain_limit", {"id": "load", "file": f"{self.d}/output/answer.json", "words": words, "how_confirmed": "It states the load."})]
+    limit = [("record_limits", {"limits": [{"id": "load", "must": "the load is stated", "document": "criteria.md"}]})]
+    self.go([[("write_file", {"path": f"{self.d}/output/answer.json", "content": '{"note": "the load is 39 psf"}'})], limit,
+             said("everything is fine here"), said("the load is 39 psf"), self.finish()])
+    self.assertIn("these words are not in answer.json", self.told())
+    second = next(c for c in SCRIPT["calls"] if "checking someone else's" in c["messages"][0]["content"])
+    self.assertIn("NO PROGRAM BEHIND THEM", second["messages"][1]["content"])
+    self.assertIn("the load is 39 psf", second["messages"][1]["content"])
+
+  def row(self):
+    return json.loads(next(x for x in reversed(self.session.logs) if x.startswith("METRIC "))[7:])
+
+  def test_reader_without_an_answer_is_no_verdict(self):
+    look = [("bash", {"command": "true"})]
+    self.go([self.write(39), self.limit(), self.finish()], [look] * harness.READER_TURNS + ["I am not sure."])
+    self.assertEqual(self.row()["reader_verdict"], 0)
+    self.assertTrue(any("reader: no verdict" in x for x in self.session.logs))
+
+  def test_reader_stays_under_its_dollars(self):
+    look = [("bash", {"command": "true"})]
+    old, harness.MAX_TASK_USD = harness.MAX_TASK_USD, 0.25
+    try:
+      self.go([self.write(39), self.limit(), self.finish()], [look] * 40 + ['{"problems": []}'])
+    except StopIteration:
+      pass
+    finally:
+      harness.MAX_TASK_USD = old
+    self.assertLessEqual(self.row()["reader_usd"], 0.05)
+    self.assertGreater(self.row()["reader_usd"], 0.01)
+
+  def test_better_design_is_asked_for_before_the_second_look(self):
+    self.task += " Minimize the cost."
+    self.go([self.write(39), self.limit(), self.finish(), self.write(38), self.finish("38")])
+    self.assertEqual(self.answer(), 38)
+    order = [("reader" if "checking someone else's" in c["messages"][0]["content"] else "solver") for c in SCRIPT["calls"]]
+    self.assertEqual(order[-1], "reader")
+    self.assertIn("Every check passed, and this version is kept", self.told())
+
+  def test_limit_list_comes_back_after_shortening(self):
+    old, harness.core.COMPACT_AT_TOKENS = harness.core.COMPACT_AT_TOKENS, 900
+    look = [("bash", {"command": "seq 1 900"})]
+    try:
+      self.go([self.write(39), self.limit()] + [look] * 16 + [self.finish()])
+    finally:
+      harness.core.COMPACT_AT_TOKENS = old
+    talks = [json.dumps(c["messages"]) for c in SCRIPT["calls"]]
+    self.assertEqual(max(x.count(harness.LIST_MARK) for x in talks), 1)
+    self.assertIn("load <= 40 psf [criteria.md]", next(x for x in talks if harness.LIST_MARK in x).split(harness.LIST_MARK)[1])
+    self.assertGreater(self.row()["compactions"], 0)
 
   def test_silent_program_proves_nothing(self):
     both = [("record_limits", {"limits": [{"id": "load", "must": "a", "document": "criteria.md"}, {"id": "b", "must": "b", "document": "criteria.md"}]})]

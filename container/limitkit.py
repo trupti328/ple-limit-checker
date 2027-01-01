@@ -121,6 +121,7 @@ SIZES = ["14", "12", "10", "8", "6", "4", "3", "2", "1", "1/0", "2/0", "3/0", "4
 AMPACITY = {
     ("cu", 75): [20, 25, 35, 50, 65, 85, 100, 115, 130, 150, 175, 200, 230, 255, 285, 310, 335, 380, 420, 475],
     ("cu", 90): [25, 30, 40, 55, 75, 95, 115, 130, 145, 170, 195, 225, 260, 290, 320, 350, 380, 430, 475, 535],
+    ("cu", 60): [15, 20, 30, 40, 55, 70, 85, 95, 110, 125, 145, 165, 195, 215, 240, 260, 280, 320, 350, 400],
     ("al", 75): [None, 20, 30, 40, 50, 65, 75, 90, 100, 120, 135, 155, 180, 205, 230, 250, 270, 310, 340, 385],
 }
 # NEC Chapter 9 Table 8, stranded uncoated copper, DC ohms per 1000 ft at 75 C
@@ -134,6 +135,27 @@ def ampacity(size, metal="cu", temp=75):
     if value is None:
         raise ValueError("no table value")
     return value
+
+
+SMALL_WIRE = {("14", "cu"): 15, ("12", "cu"): 20, ("10", "cu"): 30, ("12", "al"): 15, ("10", "al"): 25}
+
+
+def small_wire_limit(size, metal="cu"):
+    """Largest breaker or fuse on a small wire (NEC 240.4(D)), or None when the rule does not apply."""
+    return SMALL_WIRE.get((str(size), metal))
+
+
+def terminal_ampacity(size, circuit_amps, metal="cu", listed_75=False):
+    """The most a wire may carry at its terminals, NEC 110.14(C).
+
+    Circuits of 100 A or less use the 60 C column unless every terminal is listed for 75 C; larger ones use 75 C.
+    A 90 C wire may only start its derating from the 90 C column: the result must still not pass this number.
+    """
+    if circuit_amps <= 100 and not listed_75:
+        if metal != "cu":
+            raise ValueError("read the 60 C column for aluminum in the project's own table")
+        return ampacity(size, metal, 60)
+    return ampacity(size, metal, 75)
 
 
 def ambient_factor(ambient_c, rating_c, table_c=30.0):
@@ -155,8 +177,17 @@ def amps(kva, volts_ll, phases=3):
     return kva * 1000.0 / (volts_ll * (math.sqrt(3) if phases == 3 else 1.0))
 
 
-def voltage_drop(current, length_ft, r_per_kft, x_per_kft=0.0, pf=1.0, volts=480.0, phases=3, sets=1):
-    """(volts dropped, percent). One-way length. Ohms per 1000 ft per conductor."""
+# NEC Chapter 9 Table 9, copper in steel conduit: (AC ohms, reactance) per 1000 ft, 75 C. For other conduits, metals
+# and sizes read the project's own table. R_CU above is the DC value and runs low on large sizes.
+RX_CU_STEEL = {"12": (2.0, 0.068), "10": (1.2, 0.063), "4": (0.31, 0.060), "2": (0.20, 0.057), "1/0": (0.12, 0.055),
+               "250": (0.054, 0.052), "500": (0.029, 0.048)}
+
+
+def voltage_drop(current, length_ft, r_per_kft, x_per_kft, pf, volts, phases=3, sets=1):
+    """(volts dropped line to line, percent). One-way length. AC resistance and reactance, ohms per 1000 ft per conductor.
+
+    Reactance and power factor have no default on purpose: leaving them out hides drop on large conductors.
+    """
     k = math.sqrt(3) if phases == 3 else 2.0
     sin = math.sqrt(max(0.0, 1 - pf * pf))
     vd = k * current * (length_ft / 1000.0) * (r_per_kft * pf + x_per_kft * sin) / sets
@@ -424,8 +455,11 @@ def puffing_hz(diameter_m):
 
 
 # --------------------------------------------------------------- structural
-def lrfd(d=0, l=0, lr=0, s=0, r=0, w=0, e=0, f1=0.5, edition="7-16"):
-    """ASCE 7 basic strength combinations as a dict. f1 is 1.0 for heavy or public live load.
+def lrfd(d=0, l=0, lr=0, s=0, r=0, w=0, e=0, f1=1.0, edition="7-16"):
+    """ASCE 7 basic strength combinations as a dict.
+
+    f1 is the live load factor beside wind, earthquake or roof load. It may be cut to 0.5 only where the live load is
+    100 psf or less and the space is not a garage or for public assembly, so pass 0.5 only when that is confirmed.
 
     edition "7-16" (snow 1.6 and 0.5, also 7-10) or "7-22" (strength-level snow, 1.0 and 0.3).
     """
@@ -501,10 +535,35 @@ def floor_force(forces, weights, level, sds, ie=1.0):
     return min(max(raw, 0.2 * sds * ie * wpx), 0.4 * sds * ie * wpx)
 
 
+def wall_anchor_force(wall_weight, sds, diaphragm_span_ft=0.0, ie=1.0, flexible=True):
+    """Seismic force to tie a wall to its diaphragm (ASCE 7 12.11.2.1), in the unit of wall_weight (force or force per area).
+
+    0.4 SDS ka Ie Wp, never under 0.2 ka Ie Wp. ka = 1 + span/100 up to 2, and 1 for a rigid diaphragm. Before the 1.4
+    for steel parts. The project's criteria may set a larger floor.
+    """
+    ka = min(2.0, 1.0 + diaphragm_span_ft / 100.0) if flexible else 1.0
+    return max(0.4 * sds, 0.2) * ka * ie * wall_weight
+
+
+def drift_at_step(pg, upper_ft, lower_ft, clear_ft, importance=1.0):
+    """Design drift at a roof step, ASCE 7-10 and 7-16: dict with height, surcharge psf, width and the side that governs.
+
+    Takes the larger of the leeward drift (upper roof length) and three quarters of the windward one (lower roof
+    length). clear_ft is the step height less the balanced snow. A taller drift is cut to it and spreads wider.
+    """
+    lee, _, _, density = snow_drift(pg, upper_ft, "7-16", importance=importance)
+    wind = 0.75 * snow_drift(pg, lower_ft, "7-16", importance=importance)[0]
+    hd = max(lee, wind)
+    width = 4 * hd
+    if hd > clear_ft:
+        width, hd = min(4 * hd ** 2 / clear_ft, 8 * clear_ft), clear_ft
+    return {"height": hd, "surcharge": hd * density, "width": width, "governs": "leeward" if lee >= wind else "windward"}
+
+
 def snow_drift(pg, fetch, edition="7-16", winter_wind=None, importance=1.0):
     """Leeward drift at a step: (height ft, peak surcharge psf, width ft, density pcf). pg in psf, fetch in ft.
 
-    Uncapped: compare the height with the clear step above the balanced snow. 7-22 needs the winter wind parameter.
+    Uncapped, and for the leeward side only (drift_at_step does both sides and the cap): compare the height with the clear step above the balanced snow. 7-22 needs the winter wind parameter.
     """
     density = min(0.13 * pg + 14, 30.0)
     if edition == "7-22":
@@ -516,9 +575,25 @@ def snow_drift(pg, fetch, edition="7-16", winter_wind=None, importance=1.0):
 
 
 def punching_stress(fc, d, perimeter, beta=1.0, alpha_s=40, lam=1.0, size_effect=False):
-    """Two-way shear stress the concrete carries, psi (ACI 318), before phi. d in inches."""
+    """Two-way shear stress the concrete carries, psi (ACI 318), before phi. d in inches.
+
+    Compare phi times this with punching_demand, which includes the column moment. size_effect is the 318-19 factor.
+    """
     k = min(4.0, 2 + 4.0 / beta, 2 + alpha_s * d / perimeter)
     return k * lam * math.sqrt(fc) * (min(1.0, math.sqrt(2 / (1 + d / 10.0))) if size_effect else 1.0)
+
+
+def punching_demand(vu, mu, c1, c2, d):
+    """Largest shear stress around an interior column, with the moment the slab passes to it (ACI 318 8.4.4.2).
+
+    vu and mu in one unit system (lb and lb-in give psi). c1 is the column side along the moment. An edge or corner
+    column needs its own critical section, so this does not cover it.
+    """
+    b1, b2 = c1 + d, c2 + d
+    area = 2 * d * (b1 + b2)
+    jc = d * b1 ** 3 / 6.0 + b1 * d ** 3 / 6.0 + d * b2 * b1 ** 2 / 2.0
+    share = 1 - 1 / (1 + 2 / 3.0 * math.sqrt(b1 / b2))
+    return vu / area + share * abs(mu) * (b1 / 2) / jc
 
 
 def interaction(parts):
@@ -1127,6 +1202,70 @@ def limits(store="/tmp/limitbook"):
         return json.load(f)
 
 
+def unpack(path):
+    """Opens a zip into a fresh folder and returns {name inside: path of the extracted file}. Use it in check programs."""
+    import tempfile
+    folder, out = tempfile.mkdtemp(prefix="unpack-"), {}
+    with zipfile.ZipFile(path) as z:
+        for n in z.namelist():
+            if not n.endswith("/") and not n.startswith("/") and ".." not in n.split("/"):
+                out[n] = z.extract(n, folder)
+    return out
+
+
+def shown(path, quote):
+    """Does a deliverable really contain these words? Returns (state, words): ok, missing or picture."""
+    if not os.path.exists(path):
+        return "missing", "no such file: %s" % path
+    if os.path.isdir(path):
+        files = [os.path.join(r, n) for r, _, names in os.walk(path) for n in names]
+    else:
+        files = list(unpack(path).values()) if path.lower().endswith(".zip") else [path]
+    want, read = _plain(str(quote)).replace(" ", ""), 0
+    for f in files:
+        body = _plain(text_of(f, 2000000)).replace(" ", "")
+        read += bool(body)
+        if want and want in body:
+            return "ok", "found in %s" % os.path.basename(f)
+    if not read:
+        return "picture", "no text can be read in %s" % os.path.basename(path)
+    return "missing", "these words are not in %s" % os.path.basename(path)
+
+
+def ghost(program, hidden):
+    """Runs a check program as if the files in hidden did not exist. A check that still passes proves nothing."""
+    import ast
+    hidden = [os.path.abspath(h) for h in hidden]
+
+    def is_hidden(p):
+        try:
+            p = os.path.abspath(os.fsdecode(p))
+        except (TypeError, ValueError):
+            return False
+        return any(p == h or p.startswith(h + os.sep) for h in hidden)
+
+    def watch(event, args):
+        if event in ("open", "sqlite3.connect") and args and is_hidden(args[0]):
+            raise FileNotFoundError("hidden for this test: %s" % args[0])
+        if event in ("subprocess.Popen", "os.system") and any(h in str(args) for h in hidden):
+            raise FileNotFoundError("hidden for this test")
+
+    class Rename(ast.NodeTransformer):
+        """Libraries written in C open files unseen, so the names in the program are changed too."""
+
+        def visit_Constant(self, node):
+            if isinstance(node.value, str):
+                for h in hidden:
+                    node.value = node.value.replace(h, h + ".hidden")
+            return node
+
+    with open(program, encoding="utf-8") as f:
+        code = compile(Rename().visit(ast.parse(f.read())), program, "exec")
+    sys.argv = [program]
+    sys.addaudithook(watch)
+    exec(code, {"__name__": "__main__", "__file__": program})
+
+
 PLACEHOLDER = re.compile(r"\[(?:TBD|TODO|XX+|insert[^\]]*|name|date|option [^\]]*)\]|\bTBD\b|\bTODO\b|lorem ipsum|"
                          r"<(?:insert|placeholder)[^>]*>", re.I)
 XL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
@@ -1303,6 +1442,11 @@ def main(argv):
     elif cmd == "sources":
         with open(args[1], encoding="utf-8") as f:
             print(json.dumps([source_check(args[0], *row) for row in json.load(f)]))
+    elif cmd == "shown":
+        with open(args[0], encoding="utf-8") as f:
+            print(json.dumps([shown(*row) for row in json.load(f)]))
+    elif cmd == "ghost":
+        ghost(args[0], args[1:])
     elif cmd == "audit":
         report = {}
         for p in args:

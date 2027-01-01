@@ -2,7 +2,7 @@
 
     python3 tools/mock_model.py 4000
 
-It can answer a short prompt, create the small file the kit's smoke task asks for, call one MCP tool and
+It writes a small stand-in where a practice task wants its file, so that the export can be tested. It can also answer a short prompt, create the small file the kit's smoke task asks for, call one MCP tool and
 save what it says, and hand in. Enough for `kit check`.
 """
 import json
@@ -30,6 +30,20 @@ def decide(body):
   served = [n for n in tools if n not in own]
   if served and not done:
     return [(served[0], {k: "x" for k in (tools[served[0]].get("parameters") or {}).get("required") or []})]
+  wanted = re.search(r"/filesystem/[\w./-]+/output/submission\.zip", task)
+  if not named and "bash" in tools and not any("stand-in saved" in flat(m["content"]) for m in done):
+    place = f"Path({wanted.group(0)!r})" if wanted else (
+        "next((p / 'output/solution.py' for p in box), Path('/app/output/memo.md'))" if "solution.py" in task else
+        "next((p / 'submission/model.ifc' for p in box), Path('/app/output/memo.md'))" if "model.ifc" in task else
+        "Path('/app/output/memo.md')")
+    code = ("import zipfile\nfrom pathlib import Path\nbox = [p for p in sorted(Path('/app/files').glob('*')) if p.is_dir()]\n"
+            f"p = {place}\np.parent.mkdir(parents=True, exist_ok=True)\n"
+            "if p.suffix == '.zip':\n  with zipfile.ZipFile(p, 'w') as z: z.writestr('README.md', 'A stand-in from a free test run.')\n"
+            "else: p.write_text('# A stand-in from a free test run.\\n')\nprint('stand-in saved', p)")
+    return [("bash", {"command": f"python3 - <<'PY'\n{code}\nPY"})]
+  if not named and "bash" in tools:
+    saved = re.search(r"stand-in saved (\S+)", " ".join(flat(m["content"]) for m in done)).group(1)
+    return [("finish", {"deliverables": [saved], "summary": "A stand-in from a free test run."})] if "finish" in tools else "done"
   if not any("now holds" in flat(m["content"]) for m in done):
     words = re.sub(r"\n\[\d+ minutes left\]", "", flat(done[-1]["content"])).strip() if served else "HELLO"
     return [("write_file", {"path": path, "content": words + "\n"})]

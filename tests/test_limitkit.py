@@ -1,5 +1,5 @@
 """Checks the helpers against worked values from outside this code."""
-import json, math, os, pathlib, sys, tempfile, unittest, zipfile
+import json, math, os, pathlib, subprocess, sys, tempfile, unittest, zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "container"))
 import limitkit as lk
 
@@ -25,7 +25,7 @@ class Kit(unittest.TestCase):
         self.near(lk.ambient_factor(40, 75), 0.882, 2e-3)  # the code table prints 0.88
         self.near(lk.ambient_factor(40, 90), 0.913, 2e-3)  # and 0.91
         self.near(lk.transformer_fault(1000, 480, 5.75), 20919)
-        vd, pct = lk.voltage_drop(100, 200, lk.R_CU["1"], volts=480)
+        vd, pct = lk.voltage_drop(100, 200, lk.R_CU["1"], 0, 1, 480)
         self.near(vd, math.sqrt(3) * 100 * 0.2 * 0.154)
         self.near(pct, vd / 4.8)
         for k, row in lk.AMPACITY.items():
@@ -179,6 +179,62 @@ class Kit(unittest.TestCase):
         one = lk.buried_rise((0, 1), [(0.2, 1, 30)], 0.9)
         self.near(lk.buried_rise((0, 1), [(0.2, 1, 30), (-0.2, 1, 30)], 0.9), 2 * one)
         self.assertGreater(one, lk.buried_rise((0, 1), [(0.4, 1, 30)], 0.9))
+
+    def test_reviewed_rules(self):
+        """The points that an outside review of the design raised, each against a published example or table."""
+        r, x = lk.RX_CU_STEEL["12"]
+        vd, pct = lk.voltage_drop(14, 200, r, x, 0.85, 480)  # PDHonline E426, 10 hp motor
+        self.near(vd, 8.418, 1e-3)
+        self.near(pct, 1.754, 1e-3)
+        with self.assertRaises(TypeError):
+            lk.voltage_drop(14, 200, r)  # reactance and power factor must be given
+        self.assertEqual(lk.terminal_ampacity("6", 60), 55)  # 60 C column at 100 A or less
+        self.assertEqual(lk.terminal_ampacity("6", 60, listed_75=True), 65)
+        self.assertEqual(lk.terminal_ampacity("1/0", 150), 150)
+        self.assertEqual((lk.small_wire_limit("12"), lk.small_wire_limit(10, "al"), lk.small_wire_limit("8")), (20, 25, None))
+        self.near(lk.wall_anchor_force(48, 1.0, 50), 28.8)  # Structure magazine, Aug 2018
+        self.near(lk.wall_anchor_force(48, 0.2, 50), 14.4)  # the floor governs under SDS 0.5
+        self.near(lk.wall_anchor_force(48, 1.0, 300), 0.4 * 2 * 48)
+        step = lk.drift_at_step(30, 37, 25, 13.8)  # SkyCiv, Madison
+        self.near(step["height"], 2.1, 0.01)
+        self.near(step["width"], 8.4, 0.01)
+        self.assertEqual(step["governs"], "leeward")
+        self.near(lk.drift_at_step(30, 25, 600, 50)["height"], 0.75 * lk.snow_drift(30, 600)[0])
+        low = lk.drift_at_step(30, 400, 25, 2.0)
+        self.assertEqual((low["height"], low["width"]), (2.0, 16.0))
+        self.near(lk.snow_drift(300, 100)[3], 30)  # the density cap
+        self.near(lk.punching_demand(203514, 76264 * 12, 24, 24, 7.625), 246, 3e-3)  # RISA TN192
+        self.near(lk.punching_demand(203514, 0, 24, 24, 7.625), 211, 1e-3)
+        self.near(lk.lrfd(d=10, l=50, w=20)["1.2D+W+L+small roof"], 12 + 20 + 50)
+
+    def test_check_with_the_file_hidden(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "answer.json")
+            with open(out, "w") as f:
+                f.write('{"v": 1}')
+            with zipfile.ZipFile(os.path.join(d, "pack.zip"), "w") as z:
+                z.write(out, "in/answer.json")
+
+            def ghost(program, *hidden):
+                p = os.path.join(d, "check.py")
+                with open(p, "w") as f:
+                    f.write(program)
+                r = subprocess.run([sys.executable, lk.__file__, "ghost", p, *hidden], capture_output=True, text=True,
+                                   env={**os.environ, "PYTHONPATH": os.path.dirname(lk.__file__)})
+                return r.returncode, r.stdout
+            honest = "import json\nv = json.load(open(%r))['v']\nprint('a PASS', v)" % out
+            self.assertNotEqual(ghost(honest, out)[0], 0)
+            self.assertEqual(ghost(honest, os.path.join(d, "pack.zip")), (0, "a PASS 1\n"))  # reads the working copy only
+            self.assertEqual(ghost("print('a PASS')", out)[1], "a PASS\n")
+            inside = "import limitkit as lk, json\nf = lk.unpack(%r)\nprint('a PASS', open(f['in/answer.json']).read())"
+            self.assertNotEqual(ghost(inside % os.path.join(d, "pack.zip"), os.path.join(d, "pack.zip"))[0], 0)
+            self.assertNotEqual(ghost("import subprocess\nsubprocess.check_output(['cat', %r])\nprint('a PASS')" % out, out)[0], 0)
+            seen = "import os\nprint('a', 'PASS' if os.path.exists(%r) else 'FAIL')" % out  # as a C library would look
+            self.assertEqual(ghost(seen, out)[1], "a FAIL\n")
+            self.assertEqual(lk.shown(out, '"v": 1')[0], "ok")
+            self.assertEqual(lk.shown(os.path.join(d, "pack.zip"), '"v": 1')[0], "ok")
+            self.assertEqual(lk.shown(out, "v is 2 today")[0], "missing")
+            self.assertEqual(lk.shown(os.path.join(d, "none.txt"), "x")[0], "missing")
 
     def test_mechanical_examples(self):
         self.near(lk.gpm_velocity(1545, 12.0), 4.38, 0.01)  # Open Compute, 12 in pipe

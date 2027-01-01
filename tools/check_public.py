@@ -12,7 +12,10 @@ import sys
 BANNED = [
     (re.compile(r"(^|/)\.apps_data/"), "a copy of a task's own application data"),
     (re.compile(r"(^|/)trajectory\.json$"), "a run log that quotes the task"),
-    (re.compile(r"^artifacts/[^/]+/files/(app/files|filesystem)/(?!.*output/)"), "a task folder outside the output folder"),
+    (re.compile(r"^artifacts/(?!(manifest\.json|\.gitattributes|\.gitignore)$|[a-z0-9-]+/(final_message\.md|deleted\.txt)$"
+                r"|[a-z0-9-]+/files/(filesystem/){1,2}[^/]+/output/submission\.zip$"
+                r"|[a-z0-9-]+/files/app/files/[^/]+/(output/solution\.py|submission/model\.ifc)$)"),
+     "more than the one file that the task asks the agent to write"),
     (re.compile(r"(^|/)(runs|tasks|full)/"), "a run or task folder"),
     (re.compile(r"(^|/)(instruction\.md|task\.toml|wiki_dump\.sql)$"), "a task file"),
     (re.compile(r"\.(pem|key|env)$"), "a key file"),
