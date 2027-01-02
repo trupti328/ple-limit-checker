@@ -292,8 +292,35 @@ class Whole(unittest.TestCase):
     self.task = f"Write {self.d}/output/memo.md"
     memo = f"{self.d}/output/memo.md"
     self.go([[("write_file", {"path": memo, "content": "Not approved."})], [("finish", {"deliverables": [memo], "summary": "x"})],
-             [("finish", {"deliverables": [memo], "summary": "x"})]])
+             *[[("finish", {"deliverables": [memo], "summary": "x"})]] * 2])
     self.assertIn("THEIR ANSWER IS A WRITTEN ONE", self.told())
+
+  def test_written_answer_is_questioned_once_before_the_second_look(self):
+    self.task = f"Write {self.d}/output/memo.md"
+    memo = f"{self.d}/output/memo.md"
+    done = [("finish", {"deliverables": [memo], "summary": "x"})]
+    save = lambda words: [("write_file", {"path": memo, "content": words})]
+    limit = [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "document": "criteria.md", "quote": "must not exceed 40 psf"}]}),
+             ("explain_limit", {"id": "load", "file": memo, "words": "the load stays below 40 psf", "how_confirmed": "it gives the limit"})]
+    self.go([save("Accepted: the load stays below 40 psf."), limit, done, save("Held: the load stays below 40 psf on other ground."), done])
+    asked = [i for i, c in enumerate(SCRIPT["calls"]) if "answer these four questions" in json.dumps(c["messages"][-1])]
+    read = [i for i, c in enumerate(SCRIPT["calls"]) if "checking someone else's" in c["messages"][0]["content"]]
+    self.assertEqual(len(asked), 1)
+    self.assertLess(asked[0], read[0])
+    self.assertTrue(pathlib.Path(memo).read_text().startswith("Held"))
+
+  def test_design_files_are_not_asked_the_written_questions(self):
+    self.go([self.write(39), self.limit(), self.finish()])
+    self.assertNotIn("answer these four questions", self.told())
+    self.assertIn("FOUR QUESTIONS THAT CAN OVERTURN AN ANSWER", self.told())
+
+  def test_problem_that_decides_comes_first_and_is_marked(self):
+    found = json.dumps({"problems": [{"what": "a date is off", "hard_limit": True},
+                                     {"what": "the test is for other ground", "hard_limit": False, "decides": True}]})
+    self.go([self.write(39), self.limit(), self.finish(), self.write(38), self.finish()], [found])
+    self.assertIn("1. THIS DECIDES THE ANSWER. the test is for other ground", self.told())
+    self.assertIn("2. a date is off", self.told())
+    self.assertEqual((self.row()["reader_problems"], self.row()["reader_decides"]), (2, 1))
 
   def test_same_step_again_and_again_ends(self):
     again = [("bash", {"command": "cat nothing-here"})]

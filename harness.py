@@ -83,7 +83,8 @@ def load_cards() -> dict[str, tuple[str, str]]:
 
 
 CARD = load_cards()
-GUIDE = "\n\n" + (KNOWLEDGE / "map.md").read_text(encoding="utf-8").strip().replace("{box}", BOX).replace(
+FIRST = (KNOWLEDGE / "first_questions.md").read_text(encoding="utf-8").strip()  # one text for the solver, the gate and the reader
+GUIDE = "\n\n" + (KNOWLEDGE / "map.md").read_text(encoding="utf-8").strip().replace("{box}", BOX).replace("{first}", FIRST).replace(
     "{cards}", "\n".join(f"- {name}: {when}" for name, (when, _) in CARD.items()) if CARDS else "(none in this run)")
 MEMO_POINTS = (KNOWLEDGE / "memo_points.md").read_text(encoding="utf-8").strip()
 WRITTEN = (".md", ".txt", ".docx", ".doc", ".pdf", ".rtf", ".html", ".eml")
@@ -97,17 +98,23 @@ The check has two parts. You are given only the task now. Their work comes in th
 PART 1. YOUR OWN RESULTS. Work from the task and the project documents only. Do not open their output, {box}/limits.json or \
 {box}/checks. {box}/docs.json lists every project file, {box}/text holds the text of every page, and {box}/rules.txt the \
 sentences that set rules. Settle which document and revision governs. Then work out, with your own program, the few results \
-that decide the task: the governing value, the limit beside it, and the decision that follows. Write down every required \
+that decide the task: the governing value, the limit beside it, and the decision that follows. For each value, test or \
+approval that the decision rests on, write down what it was made for and which record ties it to the item here. With no such \
+record the result is "not determined", and that is your result. Write down every required \
 file, name, format, unit and rounding rule too. Be quick: the results that matter most come first. End with one JSON object:
 {{"expected": [{{"what": "...", "value": "number and unit, or the decision", "source": "document, clause or page"}}], \
+"rests_on": [{{"value": "...", "made_for": "...", "used_for": "...", "tied_by": "the record, or none"}}], \
 "must_have": ["each hard limit or required item in a few words"]}}
 
 PART 2. THEIR WORK. You then get their files and summary. Open the files. Compare each of your results with theirs. Where \
-they differ, find out who is right by going back to the source; you can be wrong too. Look hardest at units, superseded \
+they differ, find out who is right by going back to the source; you can be wrong too. First look for what would overturn the \
+decision, with the four questions you are given, in the files themselves: one table, footnote or condition that says less \
+than the decision is such a problem. Mark these "decides": true and put them first. Then look hardest at units, superseded \
 documents, sign, which load or case governs, sums that do not add up, and required items that are missing. Report only \
-problems you have confirmed with evidence. A matter of style is not a problem. End with one JSON object and nothing after it:
+problems you have confirmed with evidence. A matter of style is not a problem, and a date, name or typing slip counts only \
+when someone would act wrongly on it. End with one JSON object and nothing after it:
 {{"problems": [{{"what": "...", "where": "file and place", "evidence": "the numbers or the quoted rule", \
-"hard_limit": true}}], "limits_seen": ["each hard limit in a few words"]}}
+"hard_limit": true, "decides": false}}], "limits_seen": ["each hard limit in a few words"]}}
 Use an empty list when you confirmed no problem."""
 
 TOOLS = [
@@ -202,6 +209,16 @@ def final_json(text: str, key: str = "problems") -> dict[str, Any] | None:
     if isinstance(value, dict) and isinstance(value.get(key), list):
       found = value
   return found
+
+
+def written(paths: list[str]) -> bool:
+  """Whether the answer is words, not a design. Also true when it is only the final message."""
+  return all(p.lower().endswith(WRITTEN) for p in paths)
+
+
+def decides(problem: dict[str, Any]) -> bool:
+  """Whether the reader says that this problem overturns the answer."""
+  return str(problem.get("decides")).lower() == "true"
 
 
 def VERDICT(line: str) -> re.Match[str] | None:  # pylint: disable=invalid-name
@@ -425,12 +442,14 @@ class LimitAgent(core.Agent):
     self.count = {"prompt_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "file_problems": 0,
                   "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0, "reader_verdict": -1, "hollow": 0,
                   "by_reading": 0, "changed_after_reader": 0, "compactions": 0, "cards": 0, "reader_expected": 0,
-                  "stale_most": 0, "stopped_looping": 0, "outages": 0, "cut_short": 0}
+                  "stale_most": 0, "stopped_looping": 0, "outages": 0, "cut_short": 0,
+                  "reader_decides": 0}
     self.seen: dict[str, set[int]] = {}  # call -> results it has given
     self.stale = self.repeats = 0  # turns in a row that brought nothing new
     self.replies = self.outages = 0  # answers from the model; failures since the last one
     self.reviewed = ""  # fingerprint of the files the second engineer saw
     self.asked_cheaper = False
+    self.asked_first = False
     self.warned: set[str] = set()
     self.outputs = 0
     self.tools += [t for t in TOOLS if (LIMITS or t["function"]["name"] not in LIMIT_TOOLS)
@@ -805,6 +824,13 @@ class LimitAgent(core.Agent):
                 " searched the allowed options with code for a cheaper, lighter or shorter one that passes every check, do"
                 " it now and save it. A second engineer then reads the final version, so finish improving first. Call"
                 " finish again when it is as good as you can make it.")
+      if LIMITS and not self.asked_first and not last and written(paths or self.named_outputs([])) and self.usd < 0.6 * MAX_TASK_USD:
+        self.asked_first = True
+        return ("Every check passed, and this version is kept. Your answer is a written one, and checks cannot see whether it"
+                " rests on the right ground. Open the saved files and answer these four questions from the records, each with"
+                f" the document it comes from:\n\n{FIRST}\n\nWhere an answer changes the decision, correct the decision and"
+                " every table, figure and condition that rests on it. Where the files already hold up, change nothing. Then"
+                " call finish again; a second engineer reads the final version.")
     elif self.best:
       await self.restore()
     if READER and not self.read_once and not last and self.time_for_reader():
@@ -815,13 +841,14 @@ class LimitAgent(core.Agent):
       if problems:
         self.hard_until = self.turns + FIX_TURNS
         listed = "\n".join(
-            f"{i}. {p.get('what')} ({p.get('where')}). Evidence: {p.get('evidence')}"
+            f"{i}. {'THIS DECIDES THE ANSWER. ' if decides(p) else ''}{p.get('what')} ({p.get('where')}). Evidence: {p.get('evidence')}"
             for i, p in enumerate(problems, 1))
         extra = ("\n\nThese were also worth a look:\n- " + "\n- ".join(notes)) if notes else ""
         return ("Every check passed. A second engineer worked out the key results first, then read your files and reported the"
                 f" problems below. They can be wrong too.\n\n{listed}{extra}\n\nTest each one against the source. Fix"
-                " the real ones, add any missed hard limit with record_limits and set_check, and leave correct work"
-                " alone. Then call finish again.")
+                " the real ones. One that decides the answer is fixed only when the decision, every table and every condition"
+                " say the same; a caveat or the word provisional beside the old result is no correction. Add any missed hard limit"
+                " with record_limits and set_check, and leave correct work alone. Then call finish again.")
     if self.reviewed and await self.stamp(paths) != self.reviewed:
       self.count["changed_after_reader"] = 1
     self.disclose()
@@ -875,7 +902,8 @@ class LimitAgent(core.Agent):
     for k in ("prompt_tokens", "cached_tokens", "output_tokens", "thinking_tokens"):
       self.count[k] += reader.count[k]
     problems = [p for p in (found or {}).get("problems", []) if isinstance(p, dict) and p.get("what")]
-    problems.sort(key=lambda p: not p.get("hard_limit"))
+    problems.sort(key=lambda p: (not decides(p), not p.get("hard_limit")))
+    self.count["reader_decides"] = sum(map(decides, problems))
     self.count["reader_verdict"] = 0 if found is None else 1
     await self.session.log(f"reader: {'no verdict' if found is None else f'{len(problems)} problems'}, ${reader.usd:.2f}")
     return problems[:12]
@@ -987,10 +1015,10 @@ class Reader(LimitAgent):
 
   def their_work(self, own: str) -> str:
     """The second part: their files and summary, beside the results the reader worked out alone."""
-    written = all(p.lower().endswith(WRITTEN) for p in self.paths)  # also when the answer is only the final message
     return ("PART 2. THEIR WORK\n\nTHEIR DELIVERABLES\n" + ("\n".join(self.paths) or "(see the task for where they belong)")
             + "\n\nTHEIR SUMMARY\n" + self.session.final_message + self.claims()
-            + ("\n\n" + MEMO_POINTS if written else "")
+            + "\n\nFOUR QUESTIONS THAT CAN OVERTURN AN ANSWER. Put them to the files first:\n" + FIRST
+            + ("\n\n" + MEMO_POINTS if written(self.paths) else "")
             + "\n\nYOUR OWN RESULTS FROM PART 1\n" + (core.clip(own, 8000) or "(none written down)")
             + "\n\nCompare the two, then end with the JSON object that has the problems list.")
 

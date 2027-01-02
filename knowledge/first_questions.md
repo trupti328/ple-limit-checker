@@ -1,0 +1,4 @@
+1. Does every borrowed value belong to this item? A test, certificate, rating, calculation or drawing counts only for the source, batch, place, revision and condition it was made for. Look for the record that ties it to the item here. Most values have one.
+2. Where no record makes that tie, is the result called not determined? Then hold or reject the item as the rules say, and name the missing test or record as required. These undo such a decision: a pass marked provisional, a verdict worked out with the borrowed value, and an easier way to close the matter than the rules give.
+3. What did each earlier approval cover, and on what date? State its scope. It proves nothing for a source, scope or revision that lies outside it or came later.
+4. What do the adopted code and the law ask for this work, besides the project's own documents? Think of inspections, tests, permits, and who must be present and for how long. Compare that with what the record shows was done.

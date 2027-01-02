@@ -5,7 +5,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CARDS = sorted((ROOT / "knowledge/cards").glob("*.md"))
-ALL = [*CARDS, ROOT / "knowledge/map.md", ROOT / "knowledge/memo_points.md"]
+ALL = [*CARDS, ROOT / "knowledge/map.md", ROOT / "knowledge/memo_points.md", ROOT / "knowledge/first_questions.md"]
 
 
 class Knowledge(unittest.TestCase):
@@ -20,6 +20,11 @@ class Knowledge(unittest.TestCase):
   def test_short_enough(self):
     for p in ALL:
       self.assertLess(len(p.read_text(encoding="utf-8").split()), 700 if p.name == "map.md" else 420, p.name)
+
+  def test_the_four_questions_stand_in_the_map(self):
+    self.assertEqual((ROOT / "knowledge/map.md").read_text(encoding="utf-8").count("{first}"), 1)
+    first = (ROOT / "knowledge/first_questions.md").read_text(encoding="utf-8")
+    self.assertEqual(re.findall(r"^(\d)\. ", first, re.M), ["1", "2", "3", "4"])
 
   def test_helpers_named_on_cards_exist(self):
     have = set(re.findall(r"^def (\w+)", (ROOT / "container/limitkit.py").read_text(encoding="utf-8"), re.M)) | {"view_page"}
