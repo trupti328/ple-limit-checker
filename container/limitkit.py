@@ -1033,6 +1033,78 @@ def _sentences(text):
                 yield s
 
 
+NOT_A_TITLE = re.compile(r"^(page|date|rev|revision|no|document|doc|project|to|from|cc|attn|ref|sheet|tel|www|http|confidential|"
+                         r"draft|superseded|copyright)\b|@|^[\W\d]*$", re.I)
+COMMON = set("""about above after also answer based been before being below between both complete could deliver deliverable
+document documents does done each every file files final following folder found from given have here include including into
+make more must need needed only other output over please project provide provided report required requirement requirements
+result results same save saved shall should show some such task than that their them then there these they this those through
+under used using want what when where which while will with within work would write written your""".split())
+
+
+def about(parts, kind):
+    """What a document is about, in its own words: the subject, the first heading or title line, or the sheet names."""
+    if kind in ("xlsx", "xlsm"):
+        return "sheets " + ", ".join(a[6:] for a, _ in parts[:8])
+    top = [" ".join(x.split()) for x in parts[0][1][:3000].split("\n")]
+    for rx in (r"^subject\s*:\s*(.{6,})", r"^(?:re|title)\s*:\s*(.{6,})", r"^#{1,2}\s+(.{6,})"):
+        for x in top:
+            m = re.match(rx, x, re.I)
+            if m:
+                return m.group(1).strip("* ")[:90]
+    for x in top[:25]:
+        if 8 <= len(x) <= 110 and len(re.findall(r"[A-Za-z]{3,}", x)) >= 2 and not NOT_A_TITLE.search(x):
+            return x.strip("#* ")[:90]
+    return ""
+
+
+def words_of(text):
+    """Words and tags that can tell documents apart: no short or common words, one form for singular and plural."""
+    out = []
+    for w in re.findall(r"[A-Za-z0-9]+(?:[-.][A-Za-z0-9]+)*", text.lower()):
+        tag = any(c.isdigit() for c in w)
+        if (tag and len(w) > 2 and re.search(r"[a-z]", w)) or (not tag and len(w) > 3 and w not in COMMON):
+            out.append(w[:-1] if not tag and w.endswith("s") and not w.endswith("ss") and len(w) > 4 else w)
+    return out
+
+
+def nearness(docs, question):
+    """({word: weight}, [(score, doc index, its best words)]). A word counts for more when fewer documents have it."""
+    asked = set(words_of(re.sub(r"(?:/[\w.-]+){2,}", " ", question)))  # paths are not about the subject
+    if not asked or not docs:
+        return {}, []
+    held = []
+    for d in docs:
+        text = os.path.basename(d["path"]).replace("_", " ") + " " + d.get("about", "")
+        head = set(words_of(text))
+        if d.get("text"):
+            with open(d["text"], encoding="utf-8") as f:
+                f.readline()  # the path, which is our own line
+                text += " " + f.read(600000)
+        held.append((set(words_of(text)) & asked, head & asked))
+    df = {w: sum(w in h for h, _ in held) for w in asked}
+    # a word that most documents hold says nothing
+    weight = {w: math.log(len(docs) / n) for w, n in df.items() if n and (n <= 0.6 * len(docs) or len(docs) < 4)}
+    rows = []
+    for i, (h, head) in enumerate(held):
+        best = sorted((w for w in h if weight.get(w, 0) > 0), key=lambda w: (-weight[w], w))
+        score = sum(weight[w] for w in best) + 2 * sum(weight.get(w, 0) for w in head)
+        if best:
+            rows.append((score, i, best))
+    return weight, sorted(rows, key=lambda r: (-r[0], r[1]))
+
+
+def versions(docs):
+    """Documents that share a number, or a title, in more than one version: [(name, [doc index])]."""
+    groups = {}
+    for i, d in enumerate(docs):
+        key = (d.get("number") or "").upper() or (d.get("about", "").lower() if len(d.get("about", "")) > 14 and d.get("revision") else "")
+        if key:
+            groups.setdefault(key, []).append(i)
+    return [(k, v) for k, v in groups.items()
+            if 1 < len(v) < 9 and len({(docs[i].get("revision"), docs[i].get("date")) for i in v}) > 1]
+
+
 def intake(roots, store, max_files=1500):
     """Reads every file once. Saves the text in store/text, and returns one record for each document."""
     os.makedirs(os.path.join(store, "text"), exist_ok=True)
@@ -1070,6 +1142,8 @@ def intake(roots, store, max_files=1500):
             for a, b in parts:
                 f.write(("\n=== %s ===\n" % a if a else "") + b + "\n")
         prose = ext in (".pdf", ".docx", ".md", ".txt", ".html", ".eml", ".rtf", ".htm")
+        if prose or ext in (".xlsx", ".xlsm"):
+            doc["about"] = about(parts, ext[1:])
         if prose:
             top = parts[0][1][:2500]
             for key, rx in (("number", DOC_NO), ("revision", REVISION), ("date", DATE)):
@@ -1103,12 +1177,30 @@ LIBRARIES = ("numpy", "scipy", "pandas", "openpyxl", "docx", "fitz", "pdfplumber
              "matplotlib", "reportlab", "PIL", "pulp", "ortools", "networkx", "cv2", "pytesseract")
 
 
-def overview(docs, rules, store, room=24000):
-    """What the engineer is shown before the first move: the files, what needs eyes, and the rule sentences."""
+def overview(docs, rules, store, room=24000, question=""):
+    """What the engineer is shown before the first move: the files, what needs eyes, and the rule sentences.
+
+    With the question, the documents and the rules nearest to it come first."""
+    weight, near = nearness(docs, question)
     base = os.path.commonpath([os.path.dirname(d["path"]) for d in docs]) if docs else "."
+    name_of = lambda i: os.path.relpath(docs[i]["path"], base)
+    first = []
+    if near:
+        first.append("NEAREST TO THE REQUEST, by the words they share with it. A program matched words, not meaning: a document that "
+                     "decides the matter can use other words, so read the list of files too.")
+        first += ["- %s%s: %s" % (name_of(i), "  !! may be out of date" if docs[i]["flags"] else "", ", ".join(w[:6]))
+                  for _, i, w in near[:12]]
+    same = versions(docs)
+    if same:
+        first += ["", "SEVERAL VERSIONS. Settle which one governs before you use a value:"]
+        first += ["- %s: %s" % (k, "; ".join("%s (revision %s, date %s%s)" % (
+            name_of(i), docs[i].get("revision", "?"), docs[i].get("date", "?"), ", may be out of date" if docs[i]["flags"] else "")
+            for i in v)) for k, v in same[:8]]
+    first = "\n".join(first)[:int(room * 0.25)]
+    tell = {i for _, i, _ in near[:40]} if len(docs) > 60 else set(range(len(docs)))
     out = ["FILES (%d), under %s" % (len(docs), base)]
     small = {}
-    for d in docs:
+    for i, d in enumerate(docs):
         rel = os.path.relpath(d["path"], base)
         if not d["words"] and not d["look"] and len(docs) > 120:
             small[os.path.dirname(rel)] = small.get(os.path.dirname(rel), 0) + 1
@@ -1118,11 +1210,17 @@ def overview(docs, rules, store, room=24000):
         bits += ["%s %s" % (k, d[k]) for k in ("number", "revision", "date") if d.get(k)]
         if d["look"]:
             bits.append("LOOK AT " + (", ".join(d["look"][:12]) + (" and more" if len(d["look"]) > 12 else "")))
-        out.append("- %s (%s)%s" % (rel, ", ".join(bits), "  !! " + "; ".join(d["flags"]) if d["flags"] else ""))
+        # the title only where it says more than the file name
+        title = d.get("about", "") if i in tell else ""
+        if title and set(words_of(title)) <= set(words_of(rel.replace("_", " ").replace("/", " "))):
+            title = ""
+        out.append("- %s (%s)%s%s" % (rel, ", ".join(bits), " " + title if title else "",
+                                      "  !! " + "; ".join(d["flags"]) if d["flags"] else ""))
     out += ["- %s: %d other files" % (k or ".", v) for k, v in sorted(small.items())]
-    text = "\n".join(out)
-    if len(text) > room * 0.6:
-        text = text[:int(room * 0.6)] + "\n... the whole list is in %s/docs.json" % store
+    text, space = "\n".join(out), int(room * 0.6) - len(first)
+    if len(text) > space:
+        text = text[:space] + "\n... the whole list is in %s/docs.json" % store
+    text = first + ("\n\n" if first else "") + text
     have = []
     for mod in LIBRARIES:
         try:
@@ -1136,7 +1234,9 @@ def overview(docs, rules, store, room=24000):
     left = room - len(text) - 300
     if rules and left > 1500:
         shown, used = set(), 0
-        for n in sorted(range(len(rules)), key=lambda n: (-rules[n][3], n)):
+        fits = [sum(weight.get(w, 0) for w in set(words_of(r[2]))) for r in rules] if weight else [0] * len(rules)
+        top = max(fits) or 1
+        for n in sorted(range(len(rules)), key=lambda n: (-rules[n][3] - 5 * fits[n] / top, n)):
             size = min(len(rules[n][2]), 320) + 12
             if used + size > left:
                 continue
@@ -1422,7 +1522,12 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     if cmd == "intake":
         docs, rules = intake(args[1:], args[0])
-        view = overview(docs, rules, args[0])
+        asked = os.path.join(args[0], "work", "question.txt")
+        question = ""
+        if os.path.isfile(asked):
+            with open(asked, encoding="utf-8") as f:
+                question = f.read()
+        view = overview(docs, rules, args[0], question=question)
         print(view)
         have = view.partition("PYTHON LIBRARIES HERE: ")[2].split("\n")[0].split(", ")
         pdf, seen = next((d for d in docs if d["kind"] == "pdf"), None), -1

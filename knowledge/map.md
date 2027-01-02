@@ -17,7 +17,7 @@ Hard requirements decide it: safety, capacity, clearance, code, format and file 
 
 ## Cards, one page each, read with open_card
 {cards}
-The project's own method, tables and edition always win over a card or a helper.
+A card is help, not a condition. When none fits, work by the method above: the question and the project's documents decide. The project's own method, tables and edition always win over a card or a helper.
 
 ## Habits
 Read only the parts you need with grep and sed, print short results, and do several things in one command. Keep scratch files in {box}/work, never beside the deliverables. When a step fails twice, change the method, not the wording. If a fact is missing from the record, say so in the deliverable and hold that decision. Never invent a source.

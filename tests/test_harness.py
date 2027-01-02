@@ -121,6 +121,13 @@ class Whole(unittest.TestCase):
     """Everything the model was shown."""
     return json.dumps([c["messages"] for c in SCRIPT["calls"]])
 
+  def test_map_of_the_documents_knows_the_question(self):
+    (pathlib.Path(self.d) / "paint.md").write_text("# Paint colours\nThe fence must be green.")
+    self.go([self.write(39), self.limit(), self.finish()])
+    start = SCRIPT["calls"][0]["messages"][1]["content"]
+    self.assertIn("NEAREST TO THE REQUEST", start)
+    self.assertIn("- criteria.md: load", start)
+
   def test_broken_limit_is_sent_back(self):
     out = self.go([self.write(55), self.limit(), self.finish(), self.write(39), self.finish("Load is 39 psf.")])
     self.assertEqual((out, self.answer()), ("Load is 39 psf.", 39))

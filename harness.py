@@ -446,6 +446,7 @@ class LimitAgent(core.Agent):
         await self.session.log(f"no python3 in the task container: {r['output'][:200]}")
         return ""
       self.kit_ready = True
+      await self.session.write_file(f"{BOX}/work/question.txt", self.session.instruction)
       roots = [self.session.workdir] + re.findall(r"(?<![\w.])/(?:filesystem|app|data|workspace|root/data)\b(?:/[\w.-]+)*",
                                                   self.session.instruction)
       want = sorted({p.rstrip("/.") for p in roots} - {"", "/"}) or ["."]

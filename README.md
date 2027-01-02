@@ -6,7 +6,7 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 
 ## How a task runs
 
-1. **Open every file.** A program saves the text of every page, marks drawings and scans that need eyes, lists each document's number, revision and date, and pulls out the sentences that set rules. This costs no tokens.
+1. **Open every file.** A program saves the text of every page, marks drawings and scans that need eyes, lists each document's number, revision and date, and pulls out the sentences that set rules. Documents and rules that share rare words with the question come first, and documents in several versions are listed side by side. This costs no tokens.
 2. **Start from a map, not a manual.** The model gets one page: how work is judged, the steps, where things are, and a list of cards. A card is one page on a kind of engineering work, with the order to work in, the usual traps, the helpers and the checks. It opens the one or two that fit, then settles which document governs.
 3. **List every limit, with its source.** Each limit names its document, clause and value, with a short quote. A program confirms that the quote is really there.
 4. **Save a complete first version early,** then calculate with tested helpers and search the allowed options with code.

@@ -159,6 +159,41 @@ class Kit(unittest.TestCase):
             self.assertEqual(check("no such file.pdf", "x")[0], "missing")
             self.assertIn("warning", check("memo.txt", "must not exceed 5%", "5")[1])
 
+    def test_map_follows_the_question(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as store:
+            def put(name, text):
+                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            for n in range(30):
+                put("site/note%02d.md" % n, "# Paint and fence notes, part %d\nThe fence must be at least %d.5 m high and the paint must not exceed 3 coats." % (n, n))
+            put("std/a1.md", "# Relay trip settings\nDocument No: STD-014\nRevision: C\nDate: 2026-08-01\nThe inverter shall trip within 2.0 seconds.")
+            put("std/old/a1.md", "# Relay trip settings\nDocument No: STD-014\nRevision: B\nDate: 2024-02-10\nSUPERSEDED\nThe inverter shall trip within 5.0 seconds.")
+            put("mail/x7.eml", "From: a@b\nSubject: Inverter 2 witness result\n\nThe inverter tripped in 4.1 seconds.")
+            docs, rules = lk.intake([d], store)
+            question = "Read the project files and say whether the inverter relay test passed. Save the report in /app/output/paint/memo.md."
+            view = lk.overview(docs, rules, store, 5000, question)
+            near, _, rest = view.partition("FILES (")
+            self.assertIn("std/a1.md: ", near)
+            self.assertIn("mail/x7.eml: ", near)
+            self.assertIn("std/old/a1.md  !! may be out of date", near)
+            self.assertNotIn("note", near)  # 'paint' is only in the path of the output file
+            self.assertIn("STD-014: ", near)
+            self.assertIn("revision B, date 2024-02-10", near)
+            self.assertIn("Inverter 2 witness result", rest)  # what a file with an empty name is about
+            self.assertIn("shall trip within 2.0 seconds", rest)
+            self.assertLess(len(view), 6000)
+            # with little room, the rule that the question is about is the one that stays
+            small = lk.overview(docs, rules, store, 9000, question).rpartition("RULE SENTENCES")[2]
+            self.assertIn("trip within 2.0", small)
+            plain = lk.overview(docs, rules, store)
+            self.assertNotIn("NEAREST", plain)
+            self.assertIn("FILES (33)", plain)
+
+    def test_map_of_nothing(self):
+        with tempfile.TemporaryDirectory() as store:
+            self.assertIn("FILES (0)", lk.overview([], [], store, question="Size the cable."))
+
     # ------------------------------------------- published worked examples (see the engineering study)
     def test_electrical_examples(self):
         w = lk.pull_weight_factor(1.60, 5.07)
