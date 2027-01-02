@@ -113,7 +113,7 @@ class Talk:
         elif not m.is_error:
           trouble, words = "", m.result or words
     if trouble:
-      raise PlanStopped(trouble)
+      raise PlanStopped(f"{trouble}: {words[:200]}" if words else trouble)
     return words
 
   @staticmethod
@@ -272,7 +272,11 @@ async def check() -> None:
     return "the code is 4711", "data:image/png;base64," + red
   ping = core.tool("ping", "Returns a code and a picture of one colour.", [])
   async with Talk([ping], use, "You test a connection.", 4, 0.5) as talk:
-    said = await talk.ask("Call ping once. Then answer with the code and the colour in the picture, nothing else.", 120)
+    try:
+      said = await talk.ask("Call ping once. Then answer with the code and the colour in the picture, nothing else.", 120)
+    except PlanStopped as exc:  # no task is involved yet, so the reason may be shown
+      print(f"PLAN stopped, {exc}")
+      raise SystemExit(1) from exc
     good = "4711" in said
     print(f"PLAN {'ok' if good else 'bad'}, replies {talk.replies}, worth ${talk.usd:.4f}, limits {talk.windows}")
     if "--show" in sys.argv:

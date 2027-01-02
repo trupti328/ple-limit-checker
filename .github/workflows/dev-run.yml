@@ -77,6 +77,25 @@ jobs:
         with: {path: entry, fetch-depth: 0, persist-credentials: false}
       - name: Test the lock before any money is spent
         run: python3 entry/tools/lock_results.py --test
+      - name: Install the subscription's official kit
+        if: inputs.model == 'sonnet-plan'
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          "$HOME/.local/bin/uv" venv -q --python 3.12 plan-venv
+          "$HOME/.local/bin/uv" pip install -q --python plan-venv/bin/python -r entry/requirements.txt claude-agent-sdk==0.2.205
+      - name: Test the sign-in
+        # before anything else is prepared, and before any Gemini credit can be spent
+        id: signin
+        if: inputs.model == 'sonnet-plan'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          test -n "$CLAUDE_CODE_OAUTH_TOKEN" || { echo "::error::the CLAUDE_CODE_OAUTH_TOKEN secret is not set"; exit 1; }
+          [[ "$CLAUDE_CODE_OAUTH_TOKEN" =~ ^sk-ant-oat01-[A-Za-z0-9_-]{80,}$ ]] && echo "the token looks whole" \
+            || echo "::warning::the saved token is cut short or has other characters in it"
+          mkdir plan-home && cd plan-home
+          timeout 180 ../plan-venv/bin/python ../entry/tools/plan_run.py --check 2> check.log \
+            || { grep -oE "^[A-Za-z]+(Error|Stopped)" check.log | tail -n 1; echo "::error::the sign-in test failed"; exit 1; }
       - name: Make room
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -90,11 +109,6 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
-      - name: Install the subscription's official kit
-        if: inputs.model == 'sonnet-plan'
-        run: |
-          uv venv -q --python 3.12 plan-venv
-          uv pip install -q --python plan-venv/bin/python -r entry/requirements.txt claude-agent-sdk==0.2.205
       - name: Start the harness on the subscription
         if: inputs.model == 'sonnet-plan'
         env:
@@ -102,11 +116,8 @@ jobs:
           MAX_USD: ${{ inputs.max_usd }}
           LIMITS: ${{ inputs.limits }}
         run: |
-          test -n "$CLAUDE_CODE_OAUTH_TOKEN" || { echo "::error::the CLAUDE_CODE_OAUTH_TOKEN secret is not set"; exit 1; }
           export MODEL_NAME=claude-sonnet-5-6 MAX_TASK_USD="$MAX_USD" COMPACT_AT_TOKENS=150000
-          mkdir plan-home && cd plan-home
-          timeout 180 ../plan-venv/bin/python ../entry/tools/plan_run.py --check 2> check.log \
-            || { grep -oE "PlanStopped: [a-z_]+" check.log; echo "::error::the sign-in test failed"; exit 1; }
+          cd plan-home
           PORT=8765 nohup ../plan-venv/bin/python ../entry/tools/plan_run.py > ../plan.log 2>&1 &
           for _ in $(seq 30); do (echo > /dev/tcp/127.0.0.1/8765) 2> /dev/null && exit 0; sleep 1; done
           echo "::error::the harness did not start; the log stays on the runner"; exit 1
@@ -197,7 +208,9 @@ jobs:
         env:
           CAP: ${{ inputs.model == 'pretend' && '0' || inputs.model == 'sonnet-plan' && '1' || inputs.max_usd }}
           SPEND_LOG: ${{ runner.temp }}/spend.jsonl
+          SIGNIN: ${{ steps.signin.outcome }}
         run: |
+          [ "$SIGNIN" != failure ] || { echo "LEDGER 0.00"; exit 0; }  # stopped before anything could cost money
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
           python3 entry/tools/pack_result.py "$run" "$CAP" run.log $(ls plan.log 2> /dev/null) 2> /dev/null
           grep -hoE "^FORM [A-Za-z_]+ (no )?tools$" mock.log 2> /dev/null | sort | uniq -c || true
