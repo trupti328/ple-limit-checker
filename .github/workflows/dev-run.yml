@@ -133,8 +133,8 @@ jobs:
           (while sleep 5; do echo "$(free -m | awk '/Mem/{print $3} /Swap/{print $3}' | paste -sd' ') $(df -m --output=used / | tail -n 1)"; done > "$RUNNER_TEMP/use.txt") &
           # it also ends with an error when a run leaves nothing to hand in, so the score decides
           python3 ../entry/tools/trace.py runs "$SPEND_LOG" 2> /dev/null &
-          # some jobs' images are about 17 GB and build slowly; a paid run ends early enough to save its files
-          limit=(timeout -k 30 18000); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 5400)
+          # the largest images take about 90 minutes to prepare; a paid run ends early enough to save its files
+          limit=(timeout -k 30 18000); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 9000)
           "${limit[@]}" uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
           ls runs/*/results.json > /dev/null 2>&1 || { echo "::error::the run ended without a result; the log stays on the runner"; exit 1; }
       - name: Test what would be handed in
