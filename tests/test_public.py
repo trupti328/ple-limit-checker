@@ -1,6 +1,7 @@
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -128,9 +129,12 @@ class PublicOutput(unittest.TestCase):
     def test_prices_match_the_agent(self):
         self.assertIn(f'"gemini-helium": {pack_result.PRICES}', (ROOT / "harness.py").read_text())
 
-    def test_workflow_has_no_download(self):
+    def test_workflow_gives_out_only_the_locked_file(self):
         text = (ROOT / ".github/workflows/dev-run.yml").read_text()
-        self.assertNotIn("upload-artifact", text)
+        self.assertEqual(text.count("upload-artifact"), 1)
+        self.assertEqual(re.findall(r"^          path: (.+)$", text, re.M), ["${{ runner.temp }}/results.cms"])
+        self.assertEqual(text.count("results.cms"), 3)  # written by lock_results.py, handed to this user, uploaded
+        self.assertLess(text.index("lock_results.py --test"), text.index("Start the model proxy"))
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("git push", text)
         self.assertIn("github.run_attempt != '1'", text)

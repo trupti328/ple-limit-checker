@@ -2,8 +2,9 @@ name: Practice tasks
 # Runs chosen practice tasks. "pretend" costs nothing and only proves that a task starts and is scored here;
 # "gemini-helium" spends the Gemini key's prepaid credit.
 # This page is public, and the contest's practice data must not be. So every step that touches a task writes to
-# a file that is deleted with the runner. Only scores and counters are printed (tools/pack_result.py), and there
-# is nothing to download. Paid runs go one at a time and stop before the agreed total (tools/ledger.py).
+# a file that is deleted with the runner. Only scores and counters are printed (tools/pack_result.py). The run's
+# files can be downloaded only in locked form, and the key that opens them is on the entrant's own computer
+# (tools/lock_results.py). Paid runs go one at a time and stop before the agreed total (tools/ledger.py).
 on:
   workflow_dispatch:
     inputs:
@@ -73,6 +74,8 @@ jobs:
           echo "::error::a paid run can't be re-run; start a new one, so that the agreed total is checked"; exit 1
       - uses: actions/checkout@v4
         with: {path: entry, fetch-depth: 0, persist-credentials: false}
+      - name: Test the lock before any money is spent
+        run: python3 entry/tools/lock_results.py --test
       - name: Make room
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
@@ -130,7 +133,8 @@ jobs:
           (while sleep 5; do echo "$(free -m | awk '/Mem/{print $3} /Swap/{print $3}' | paste -sd' ') $(df -m --output=used / | tail -n 1)"; done > "$RUNNER_TEMP/use.txt") &
           # it also ends with an error when a run leaves nothing to hand in, so the score decides
           python3 ../entry/tools/trace.py runs "$SPEND_LOG" 2> /dev/null &
-          limit=(); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 5400)  # some jobs' images are about 17 GB and build slowly
+          # some jobs' images are about 17 GB and build slowly; a paid run ends early enough to save its files
+          limit=(timeout -k 30 18000); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 5400)
           "${limit[@]}" uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
           ls runs/*/results.json > /dev/null 2>&1 || { echo "::error::the run ended without a result; the log stays on the runner"; exit 1; }
       - name: Test what would be handed in
@@ -150,6 +154,21 @@ jobs:
           git -C ../handin add -A
           public=$(said python3 ../entry/tools/check_public.py ../handin)
           echo "HANDIN {\"exported\": $made, \"accepted_by_kit\": $valid, \"may_be_public\": $public}"
+      - name: Lock the run's files
+        if: always()
+        run: |
+          # some files belong to the containers' root user
+          sudo python3 entry/tools/lock_results.py "$RUNNER_TEMP/results.cms" ple/runs run.log
+          sudo chown "$(id -u)" "$RUNNER_TEMP/results.cms"
+      - name: Keep the locked file for two weeks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: locked-${{ matrix.task }}
+          path: ${{ runner.temp }}/results.cms
+          retention-days: 14
+          if-no-files-found: warn
+          compression-level: 0
       - name: Show the score and the counters
         if: always()
         env:

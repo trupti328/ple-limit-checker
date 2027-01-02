@@ -36,7 +36,7 @@ Full thinking effort goes to the plan and to repairs, a lower one to routine ste
 
 ## What is not here
 
-The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores and the harness's own counters. Nothing else leaves the runner. `tools/check_export.py` compares what a run would hand in with the task's own files, and clears only files whose content is this agent's own work. `tools/check_public.py` fails the build if practice data is ever committed.
+The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores and the harness's own counters. The run's files leave the runner only in locked form, and only the entrant has the key (`tools/lock_results.py`). `tools/check_export.py` compares what a run would hand in with the task's own files, and clears only files whose content is this agent's own work. `tools/check_public.py` fails the build if practice data is ever committed.
 
 ## Scores
 
