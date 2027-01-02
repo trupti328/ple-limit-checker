@@ -1,6 +1,7 @@
 name: Practice tasks
 # Runs chosen practice tasks. "pretend" costs nothing and only proves that a task starts and is scored here;
-# "gemini-helium" spends the Gemini key's prepaid credit.
+# "gemini-helium" spends the Gemini key's prepaid credit. "sonnet-plan" solves on the entrant's own subscription, through the
+# official Agent SDK (tools/plan_run.py), and spends Gemini credit only for the marking, at most 1 dollar.
 # This page is public, and the contest's practice data must not be. So every step that touches a task writes to
 # a file that is deleted with the runner. Only scores and counters are printed (tools/pack_result.py). The run's
 # files can be downloaded only in locked form, and the key that opens them is on the entrant's own computer
@@ -9,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       model:
-        description: "pretend: free. gemini-helium: spends credit"
+        description: "pretend: free. gemini-helium: spends credit. sonnet-plan: own subscription, credit for marking only"
         type: choice
-        options: [pretend, gemini-helium]
+        options: [pretend, gemini-helium, sonnet-plan]
         default: pretend
       tasks:
         description: Task ids, comma-separated
@@ -52,13 +53,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COUNT: ${{ steps.list.outputs.count }}
-          MAX_USD: ${{ inputs.max_usd }}
+          MAX_USD: ${{ inputs.model == 'sonnet-plan' && '1' || inputs.max_usd }}
         run: |
           [[ "$MAX_USD" =~ ^[0-9]+(\.[0-9]+)?$ ]]
           python3 tools/ledger.py "$COUNT" "$MAX_USD"
   task:
     needs: plan
-    name: ${{ matrix.task }} ${{ inputs.model == 'pretend' && 'free' || format('paid {0}', inputs.max_usd) }}
+    name: ${{ matrix.task }} ${{ inputs.model == 'pretend' && 'free' || format('paid {0}', inputs.model == 'sonnet-plan' && '1' || inputs.max_usd) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     strategy:
@@ -89,6 +90,26 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/uv" tool install harbor==0.20.0 --with websockets
+      - name: Install the subscription's official kit
+        if: inputs.model == 'sonnet-plan'
+        run: |
+          uv venv -q --python 3.12 plan-venv
+          uv pip install -q --python plan-venv/bin/python -r entry/requirements.txt claude-agent-sdk==0.2.205
+      - name: Start the harness on the subscription
+        if: inputs.model == 'sonnet-plan'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MAX_USD: ${{ inputs.max_usd }}
+          LIMITS: ${{ inputs.limits }}
+        run: |
+          test -n "$CLAUDE_CODE_OAUTH_TOKEN" || { echo "::error::the CLAUDE_CODE_OAUTH_TOKEN secret is not set"; exit 1; }
+          export MODEL_NAME=claude-sonnet-5-6 MAX_TASK_USD="$MAX_USD" COMPACT_AT_TOKENS=150000
+          mkdir plan-home && cd plan-home
+          timeout 180 ../plan-venv/bin/python ../entry/tools/plan_run.py --check 2> check.log \
+            || { grep -oE "PlanStopped: [a-z_]+" check.log; echo "::error::the sign-in test failed"; exit 1; }
+          PORT=8765 nohup ../plan-venv/bin/python ../entry/tools/plan_run.py > ../plan.log 2>&1 &
+          for _ in $(seq 30); do (echo > /dev/tcp/127.0.0.1/8765) 2> /dev/null && exit 0; sleep 1; done
+          echo "::error::the harness did not start; the log stays on the runner"; exit 1
       - name: Set the run's limits
         working-directory: entry
         env:
@@ -106,7 +127,7 @@ jobs:
           echo "CONFIG=pretend_proxy.yaml" >> "$GITHUB_ENV"
       - name: Start the model proxy
         env:
-          GEMINI_API_KEY: ${{ inputs.model == 'gemini-helium' && secrets.GEMINI_API_KEY || 'pretend' }}
+          GEMINI_API_KEY: ${{ inputs.model != 'pretend' && secrets.GEMINI_API_KEY || 'pretend' }}
           SPEND_LOG: ${{ runner.temp }}/spend.jsonl
         run: |
           test -n "$GEMINI_API_KEY" || { echo "::error::the GEMINI_API_KEY secret is not set"; exit 1; }
@@ -124,6 +145,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           TASK: ${{ matrix.task }}
           SPEND_LOG: ${{ runner.temp }}/spend.jsonl
+          PLAN: ${{ inputs.model == 'sonnet-plan' && '1' || '' }}
         run: |
           test -n "$HF_TOKEN" || { echo "::error::the HF_TOKEN secret is not set"; exit 1; }
           export MODEL_PROXY_URL=http://localhost:4000 MODEL_PROXY_KEY=$(cat "$RUNNER_TEMP/proxy.key")
@@ -135,7 +157,8 @@ jobs:
           python3 ../entry/tools/trace.py runs "$SPEND_LOG" 2> /dev/null &
           # the largest images take about 90 minutes to prepare; a paid run ends early enough to save its files
           limit=(timeout -k 30 18000); [ "$CONFIG" != pretend_proxy.yaml ] || limit=(timeout -k 30 9000)
-          "${limit[@]}" uv run python eval/run.py ../entry --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
+          entry=(../entry); [ -z "$PLAN" ] || entry=(--url ws://127.0.0.1:8765 --name limit-checker --model claude-sonnet-5-6)
+          "${limit[@]}" uv run python eval/run.py "${entry[@]}" --tasks "$TASK" --trials 1 --attempts 1 --no-export > ../run.log 2>&1 || true
           ls runs/*/results.json > /dev/null 2>&1 || { echo "::error::the run ended without a result; the log stays on the runner"; exit 1; }
       - name: Test what would be handed in
         # Builds the contest's artifacts/ folder in a copy of the entry, and checks it. Nothing is published here.
@@ -158,7 +181,7 @@ jobs:
         if: always()
         run: |
           # some files belong to the containers' root user
-          sudo python3 entry/tools/lock_results.py "$RUNNER_TEMP/results.cms" ple/runs run.log
+          sudo python3 entry/tools/lock_results.py "$RUNNER_TEMP/results.cms" ple/runs run.log $(ls plan.log 2> /dev/null)
           sudo chown "$(id -u)" "$RUNNER_TEMP/results.cms"
       - name: Keep the locked file for two weeks
         if: always()
@@ -172,11 +195,11 @@ jobs:
       - name: Show the score and the counters
         if: always()
         env:
-          CAP: ${{ inputs.model == 'pretend' && '0' || inputs.max_usd }}
+          CAP: ${{ inputs.model == 'pretend' && '0' || inputs.model == 'sonnet-plan' && '1' || inputs.max_usd }}
           SPEND_LOG: ${{ runner.temp }}/spend.jsonl
         run: |
           run=$(ls -td ple/runs/*/ 2>/dev/null | head -n 1)
-          python3 entry/tools/pack_result.py "$run" "$CAP" run.log 2> /dev/null
+          python3 entry/tools/pack_result.py "$run" "$CAP" run.log $(ls plan.log 2> /dev/null) 2> /dev/null
           grep -hoE "^FORM [A-Za-z_]+ (no )?tools$" mock.log 2> /dev/null | sort | uniq -c || true
           echo "peak MB: memory, swap, disk"
           awk '{for(i=1;i<=3;i++) if($i>m[i]) m[i]=$i} END{print m[1], m[2], m[3]}' "$RUNNER_TEMP/use.txt" 2>/dev/null || true

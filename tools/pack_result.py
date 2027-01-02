@@ -101,6 +101,8 @@ def main(run: str, cap: str, *logs: str) -> None:
         # with no counter to go by, the whole limit is taken as spent
         if "usd" not in count:
             spent = float(cap) + JUDGE_RESERVE
+        elif count.get("on_plan"):  # solved on a subscription: only the marking cost money
+            spent = everything * 1.05 if calls else JUDGE_RESERVE
         elif everything >= 0.9 * count["usd"] > 0:
             spent = everything * 1.05
         else:

@@ -28,6 +28,7 @@ Full thinking effort goes to the plan and to repairs, a lower one to routine ste
 | File | What it does |
 | --- | --- |
 | `harness.py` | The limit list, the gate, the second engineer and the undo |
+| `tools/plan_run.py` | Practice only: the same harness on a personal subscription through its official Agent SDK. The entry never loads it |
 | `knowledge/` | The map, the cards, the questions for written answers, and reference pages on what public codes ask (each names its edition and source): general engineering only, nothing from any task |
 | `container/limitkit.py` | Engineering helpers and file checks that run inside the task container |
 | `core.py`, `taskbridge.py` | Google's sample agent loop and protocol client, unchanged (Apache-2.0) |

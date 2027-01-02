@@ -542,8 +542,8 @@ class LimitAgent(core.Agent):
       await self.session.log(f"setup: {exc}")
       return ""
 
-  async def run(self) -> str:
-    """Runs the task: read, solve, check, hand in."""
+  async def opening(self) -> tuple[str, str]:
+    """Prepares the container, and returns the system prompt and the first message."""
     mcp, project = await asyncio.gather(self.connect_mcp(), self.setup())
     left = self.session.time_left()
     self.finish_margin = (
@@ -558,6 +558,11 @@ class LimitAgent(core.Agent):
     first = self.session.instruction
     if project:
       first += "\n\n---\nOverview of the project files, made by a program before you started:\n" + project + self.pages
+    return system, first
+
+  async def run(self) -> str:
+    """Runs the task: read, solve, check, hand in."""
+    system, first = await self.opening()
     self.messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
     nudges, head = 0, ""
     while True:
@@ -944,9 +949,12 @@ class LimitAgent(core.Agent):
     await self.session.log(f"restored the last version that passed: exit {r['exit_code']},"
                            f" {len(self.book.failing())} limits failing")
 
+  def second_engineer(self, paths: list[str]) -> Reader:
+    return Reader(self, paths)
+
   async def independent_reader(self, paths: list[str]) -> list[dict[str, Any]]:
     """Has a fresh conversation look for problems the solver missed. No answer is not the same as no problems."""
-    reader = Reader(self, paths)
+    reader = self.second_engineer(paths)
     try:
       found = await reader.read()
     except (core.OutOfTime, core.CutOff, openai.OpenAIError, taskbridge.TaskError) as exc:
@@ -1147,11 +1155,11 @@ class Reader(LimitAgent):
     return found
 
 
-async def solve(session: taskbridge.Session) -> str:
+async def solve(session: taskbridge.Session, engineer: type[LimitAgent] = LimitAgent) -> str:
   """Runs one task and returns the final message."""
   print(f"task: workdir {session.workdir}, model {core.MODEL}, {len(session.mcp_servers)} MCP server(s)",
         file=sys.stderr)
-  agent = LimitAgent(session)
+  agent = engineer(session)
   try:
     return await agent.run()
   except taskbridge.Cancelled:
