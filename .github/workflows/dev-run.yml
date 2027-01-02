@@ -23,7 +23,7 @@ on:
         default: "1"
       max_usd:
         description: Most that one task may spend, in dollars
-        default: "2.5"
+        default: "5"
 permissions:
   contents: read
   actions: read

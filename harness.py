@@ -4,7 +4,10 @@ The model solves the task with ordinary tools. Around it, plain code keeps a lis
 of the task's hard limits. Each limit has a small check program that reads the
 saved deliverable, never the model's memory of it. The task ends only when the
 files open, every check passes on the files as they stand, and one independent
-reader, who has not seen the solver's list, has looked for limits it missed.
+reader, who works out the key results before seeing the answer, has compared them.
+
+What the model knows at the start is a short map (knowledge/map.md). Advice for
+one kind of work sits in a card (knowledge/cards), opened only when it is needed.
 
 The model loop, MCP client, retries and context handling come from Google's
 custom-openai sample (core.py, Apache-2.0). This file adds the rest.
@@ -47,7 +50,13 @@ FIX_TURNS = _int("FIX_TURNS", 6)  # model calls at full effort after work is sen
 RESULT_CHARS = _int("RESULT_CHARS", 16_000)  # the part of a tool result the model is shown; the rest stays in a file
 READER = os.environ.get("READER", "1") != "0"
 LIMITS = os.environ.get("LIMITS", "1") != "0"  # 0 turns the limit list off, for comparison runs
-MAX_TASK_USD = float(os.environ.get("MAX_TASK_USD") or 4)
+CARDS = os.environ.get("CARDS", "1") != "0"  # 0 takes the cards away, for comparison runs
+MAX_TASK_USD = float(os.environ.get("MAX_TASK_USD") or 5)
+# A stuck model repeats itself. These count turns in a row that brought nothing new.
+STALE_WARN = _int("STALE_WARN", 3)  # same calls, same results: say so
+STALE_STOP = _int("STALE_STOP", 8)  # and then end the work
+REPEAT_STOP = _int("REPEAT_STOP", 30)  # same calls, even if the results differ or they only wait
+WAITS = re.compile(r"\b(sleep|wait)\b")
 # dollars per million tokens: input, output, cached input
 PRICES = {
     "gemini-helium": (1.5, 7.5, 0.075), "gemini-4-neon": (3, 15, 0.15), "gemini-4-hydrogen": (1.5, 7.5, 0.075),
@@ -58,66 +67,43 @@ LIST_MARK = "The limit list as it stands"
 AIM = re.compile(r"minimi[sz]|lowest|cheapest|lightest|least[- ]cost|shortest|optimi[sz]|economical|life.?cycle cost|objective", re.I)
 IMAGE_KEEP = 4  # drawings kept in the conversation
 
-GUIDE = """
+KNOWLEDGE = HERE / "knowledge"
 
-## How your work is scored
-Hard requirements decide it: safety, capacity, clearance, code, format and file rules. Missing one usually caps the score \
-near 40%, and where the task asks for a register or matrix of requirements, one you met but did not list counts as missed. \
-Once all are met, a better design (cheaper, lighter, shorter) earns the rest.
 
-## Method
-1. Plan. Read the task to the end. Note every file, sheet, column, unit and rounding rule it asks for. From the overview \
-below, open the documents that set rules, and look at drawings and scans with view_page. Settle which document governs each \
-subject: contract precedence first, then the latest issued revision. Superseded, draft and cancelled documents never govern.
-2. List. Call record_limits with every hard requirement, in batches: what must be true, the document, the clause, the \
-number and unit, what it applies to, and a short exact quote. A program confirms that the quote is in that document. \
-One requirement per entry. Use what the documents say, not what you remember of a code.
-3. First version. Save every deliverable early, complete, with the exact names and columns, then improve it in place. \
-Write it with one script under {box}/work that you can change and run again, never by hand twice.
-4. Calculate with code. Keep units in variable names, and do not round until the end. Work each important result out a \
-second way.
-5. Prove. Call set_check with a program that opens the saved deliverables and tests many limits at once, printing one line \
-for each: the id, PASS or FAIL, the value and the limit. It must take values from the files and recompute them from the \
-source data, not repeat numbers from your own working. Each program is run again with the deliverables hidden, and a limit \
-that still passes then is not proven. So open the final file itself by its full path, written as one string; for a zip use \
-limitkit.unpack(path), which returns name to extracted path.
-6. Improve. Once everything passes, search the allowed options with code and keep the cheapest that still passes every \
-check. Add no margin the task did not ask for, and leave none too thin to survive rounding.
-7. Call finish with the deliverables and your summary. The files are opened and every check runs again, and problems come \
-back to you.
+def load_cards() -> dict[str, tuple[str, str]]:
+  """Reads the cards: name -> (when to use it, the whole card)."""
+  cards = {}
+  for path in sorted((KNOWLEDGE / "cards").glob("*.md")):
+    text = path.read_text(encoding="utf-8").strip()
+    when = re.search(r"^Use when: (.+)$", text, re.M)
+    cards[path.stem] = (when.group(1) if when else "", text.replace("{box}", BOX))
+  return cards
 
-## When the answer is a memo or a letter
-Most are marked on about 20 yes-or-no points. Put the decision in the first lines: approved, not approved, or approved only \
-when named conditions are met. Name each record it rests on with its number, revision and date. Show each figure with its \
-unit beside the limit it is compared with. Say what you found out of date, unsigned or in conflict and did not use. Say what \
-is outside your role and whose decision it is. End with who does what by when. Keep it to what was asked. If the task has a \
-tracker, case system or document store, read the matching record there, and update it when the task asks.
 
-## Helpers
-{box}/limitkit.py has tested helpers: units; ampacity, voltage drop, faults, generator dip, cable pulls, duct heat, lighting; \
-pipe flow, towers, moist air, water scaling, present value; load combinations, diaphragms, wall stiffness, drifts, punching, \
-footings, settlement, soil pressure, compaction; critical path; cheapest passing option; 3D routing of one or many runs and \
-clash tests; IFC boxes; limits(), the recorded limits for writing a register. See them with: \
-python3 -c "import sys; sys.path.insert(0, '{box}'); import limitkit; help(limitkit)" | grep -A4 NAME. \
-The project's own method and tables win over them.
-
-Save money: read only the parts you need with grep and sed, print short results, and do several things in one command. Keep \
-scratch files in {box}/work, never beside the deliverables. If a fact is missing from the record, say so in the deliverable \
-and hold that decision. Never invent a source."""
+CARD = load_cards()
+GUIDE = "\n\n" + (KNOWLEDGE / "map.md").read_text(encoding="utf-8").strip().replace("{box}", BOX).replace(
+    "{cards}", "\n".join(f"- {name}: {when}" for name, (when, _) in CARD.items()) if CARDS else "(none in this run)")
+MEMO_POINTS = (KNOWLEDGE / "memo_points.md").read_text(encoding="utf-8").strip()
+WRITTEN = (".md", ".txt", ".docx", ".doc", ".pdf", ".rtf", ".html", ".eml")
 
 READER_SYSTEM = """You are a licensed engineer checking someone else's finished work before it is issued. You did not \
 do the work, and you have no stake in it. You have tools inside the task's container. You may run programs and write \
 scratch files under {box}/reader, but you must not change any deliverable.
 
-Do this, in order:
-1. Read the task and the project documents that set rules. Write down for yourself every hard limit and every required \
-file, name, format, unit and rounding rule.
-2. Open the deliverables. For each limit, recalculate the value from the source documents with your own program, and \
-compare it with what the deliverable says. Look hardest at units, superseded documents, sign, which load or case \
-governs, sums that do not add up, and required items that are missing.
-3. Report only problems you have confirmed with evidence. A matter of style is not a problem.
+The check has two parts. You are given only the task now. Their work comes in the second part, so that it cannot steer you.
 
-End with one JSON object and nothing after it:
+PART 1. YOUR OWN RESULTS. Work from the task and the project documents only. Do not open their output, {box}/limits.json or \
+{box}/checks. {box}/docs.json lists every project file, {box}/text holds the text of every page, and {box}/rules.txt the \
+sentences that set rules. Settle which document and revision governs. Then work out, with your own program, the few results \
+that decide the task: the governing value, the limit beside it, and the decision that follows. Write down every required \
+file, name, format, unit and rounding rule too. Be quick: the results that matter most come first. End with one JSON object:
+{{"expected": [{{"what": "...", "value": "number and unit, or the decision", "source": "document, clause or page"}}], \
+"must_have": ["each hard limit or required item in a few words"]}}
+
+PART 2. THEIR WORK. You then get their files and summary. Open the files. Compare each of your results with theirs. Where \
+they differ, find out who is right by going back to the source; you can be wrong too. Look hardest at units, superseded \
+documents, sign, which load or case governs, sums that do not add up, and required items that are missing. Report only \
+problems you have confirmed with evidence. A matter of style is not a problem. End with one JSON object and nothing after it:
 {{"problems": [{{"what": "...", "where": "file and place", "evidence": "the numbers or the quoted rule", \
 "hard_limit": true}}], "limits_seen": ["each hard limit in a few words"]}}
 Use an empty list when you confirmed no problem."""
@@ -134,6 +120,13 @@ TOOLS = [
             "type": "string",
             "description": "Part to enlarge, as shares of the page: x0,y0,x1,y1 such as 0.5,0,1,0.5.",
         },
+    ),
+    core.tool(
+        "open_card",
+        "Read a one-page card for a kind of engineering work: the order to work in, the usual traps, the helpers and the"
+        " checks. Open the one or two that fit, before you plan.",
+        ["card"],
+        card={"type": "string", "enum": list(CARD)},
     ),
     core.tool(
         "record_limits",
@@ -193,18 +186,18 @@ TOOLS = [
     ),
 ]
 LIMIT_TOOLS = {"record_limits", "set_check", "explain_limit", "run_checks"}
-READ_ONLY = {"bash", "read_file", "view_page", "mcp_find", "mcp_call"}
+READ_ONLY = {"bash", "read_file", "view_page", "open_card", "mcp_find", "mcp_call"}
 
 
-def final_json(text: str) -> dict[str, Any] | None:
-  """Returns the last JSON object in `text` that has a problems list."""
+def final_json(text: str, key: str = "problems") -> dict[str, Any] | None:
+  """Returns the last JSON object in `text` that has a list under `key`."""
   decoder, found = json.JSONDecoder(), None
   for m in re.finditer(r"\{", text or ""):
     try:
       value, _ = decoder.raw_decode(text[m.start():])
     except ValueError:
       continue
-    if isinstance(value, dict) and isinstance(value.get("problems"), list):
+    if isinstance(value, dict) and isinstance(value.get(key), list):
       found = value
   return found
 
@@ -429,12 +422,16 @@ class LimitAgent(core.Agent):
     self.turns = 0
     self.count = {"prompt_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "file_problems": 0,
                   "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0, "reader_verdict": -1, "hollow": 0,
-                  "by_reading": 0, "changed_after_reader": 0, "compactions": 0}
+                  "by_reading": 0, "changed_after_reader": 0, "compactions": 0, "cards": 0, "reader_expected": 0,
+                  "stale_most": 0, "stopped_looping": 0}
+    self.seen: dict[str, set[int]] = {}  # call -> results it has given
+    self.stale = self.repeats = 0  # turns in a row that brought nothing new
     self.reviewed = ""  # fingerprint of the files the second engineer saw
     self.asked_cheaper = False
     self.warned: set[str] = set()
     self.outputs = 0
-    self.tools += [t for t in TOOLS if LIMITS or t["function"]["name"] not in LIMIT_TOOLS]
+    self.tools += [t for t in TOOLS if (LIMITS or t["function"]["name"] not in LIMIT_TOOLS)
+                   and (LIMITS and CARDS or t["function"]["name"] != "open_card")]
 
   # ---------------------------------------------------------------- start
   async def setup(self) -> str:
@@ -522,7 +519,7 @@ class LimitAgent(core.Agent):
         self.say("Continue the task. When it is done, call finish with the deliverables and your summary.")
         continue
       nudges, head = 0, ""
-      pictures = []
+      pictures, did = [], []
       for call, args in zip(reply.calls.values(), arguments):
         result = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
         if reply.finish == "length" and isinstance(args, str):
@@ -530,13 +527,47 @@ class LimitAgent(core.Agent):
         if isinstance(result, tuple):
           result, url = result
           pictures.append((result, url))
+        did.append((call["name"], args if isinstance(args, dict) else call["arguments"], result))
         self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": await self.shorten(result)})
       if self.ending is not None:
         return self.ending
-      self.messages[-1]["content"] += await self.reminder()
+      stuck = self.notice_loop(did)
+      if stuck is None:
+        self.count["stopped_looping"] = 1
+        await self.session.log(f"loop: {self.stale} turns with nothing new, {self.repeats} with no new call; ending")
+        return await self.wrap_up("You are repeating the same steps and nothing changes.")
+      self.messages[-1]["content"] += stuck + await self.reminder()
       self.show(pictures)
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  def notice_loop(self, did: list[tuple[str, Any, str]]) -> str | None:
+    """Returns a warning when turns bring nothing new, "" when all is well, or None when the work has to end.
+
+    Running the same program again after an edit is normal work, and the edit is a new call. So only turns in a row count,
+    and one new call or one new result starts the count again.
+    """
+    new_call = new_result = waiting = False
+    for name, args, result in did:
+      call = name + " " + (args if isinstance(args, str) else json.dumps(args, sort_keys=True))
+      waiting = waiting or bool(WAITS.search(call))
+      new_call = new_call or call not in self.seen
+      known = self.seen.setdefault(call, set())
+      new_result = new_result or hash(result) not in known
+      known.add(hash(result))
+    self.repeats = 0 if new_call else self.repeats + 1
+    if new_call or new_result:
+      self.stale = 0
+    elif not waiting:  # waiting for a long calculation looks the same each time
+      self.stale += 1
+    self.count["stale_most"] = max(self.count["stale_most"], self.stale)
+    if self.stale >= STALE_STOP or self.repeats >= REPEAT_STOP:
+      return None
+    if self.stale >= STALE_WARN:
+      return (f"\n[You have made the same calls {self.stale + 1} times with the same results. Doing it again will not help."
+              " Read the last message again and try another way, or save what you have and call finish."
+              f" The work ends by itself after {STALE_STOP - self.stale} more.]")
+    return ""
 
   def say(self, text: str) -> None:
     self.messages.append({"role": "user", "content": text})
@@ -634,6 +665,7 @@ class LimitAgent(core.Agent):
   async def run_tool(self, name: str, args: dict[str, Any]) -> Any:
     mine = {
         "view_page": self.view_page,
+        "open_card": self.open_card,
         "record_limits": self.record_limits,
         "set_check": self.set_check,
         "explain_limit": self.explain_limit,
@@ -650,6 +682,12 @@ class LimitAgent(core.Agent):
       return result if isinstance(result, tuple) else core.clip(result)
     except (taskbridge.TaskError, AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+
+  async def open_card(self, card: str) -> str:
+    if card not in CARD:
+      return f"error: no card {card!r}. There are: {', '.join(CARD)}"
+    self.count["cards"] += 1
+    return CARD[card][1]
 
   async def record_limits(self, limits: Any) -> str:
     return await self.book.record(limits)
@@ -771,7 +809,7 @@ class LimitAgent(core.Agent):
             f"{i}. {p.get('what')} ({p.get('where')}). Evidence: {p.get('evidence')}"
             for i, p in enumerate(problems, 1))
         extra = ("\n\nThese were also worth a look:\n- " + "\n- ".join(notes)) if notes else ""
-        return ("Every check passed. A second engineer then read your files without seeing your list and reported the"
+        return ("Every check passed. A second engineer worked out the key results first, then read your files and reported the"
                 f" problems below. They can be wrong too.\n\n{listed}{extra}\n\nTest each one against the source. Fix"
                 " the real ones, add any missed hard limit with record_limits and set_check, and leave correct work"
                 " alone. Then call finish again.")
@@ -824,6 +862,7 @@ class LimitAgent(core.Agent):
       found = None
     self.usd += reader.usd
     self.count["reader_usd"] = reader.usd
+    self.count["reader_expected"] = reader.count["reader_expected"]
     for k in ("prompt_tokens", "cached_tokens", "output_tokens", "thinking_tokens"):
       self.count[k] += reader.count[k]
     problems = [p for p in (found or {}).get("problems", []) if isinstance(p, dict) and p.get("what")]
@@ -900,28 +939,49 @@ class Reader(LimitAgent):
     return ("\n\nREQUIREMENTS THEY SAY ARE MET, WITH NO PROGRAM BEHIND THEM. Test every one against the source:\n"
             + "\n".join(rows)) if rows else ""
 
+  def their_work(self, own: str) -> str:
+    """The second part: their files and summary, beside the results the reader worked out alone."""
+    written = all(p.lower().endswith(WRITTEN) for p in self.paths)  # also when the answer is only the final message
+    return ("PART 2. THEIR WORK\n\nTHEIR DELIVERABLES\n" + ("\n".join(self.paths) or "(see the task for where they belong)")
+            + "\n\nTHEIR SUMMARY\n" + self.session.final_message + self.claims()
+            + ("\n\n" + MEMO_POINTS if written else "")
+            + "\n\nYOUR OWN RESULTS FROM PART 1\n" + (core.clip(own, 8000) or "(none written down)")
+            + "\n\nCompare the two, then end with the JSON object that has the problems list.")
+
   async def read(self) -> dict[str, Any] | None:
     before = await self.stamp(self.paths)
     self.messages = [
         {"role": "system", "content": READER_SYSTEM.format(box=BOX)},
         {"role": "user", "content": "THE TASK THE OTHER ENGINEER WAS GIVEN\n\n" + self.session.instruction
-         + "\n\nTHEIR DELIVERABLES\n" + ("\n".join(self.paths) or "(see the task for where they belong)")
-         + "\n\nTHEIR SUMMARY\n" + self.session.final_message + self.claims()},
+         + "\n\nStart with part 1."},
     ]
-    summary, found, dearest = self.session.final_message, None, 0.0
+    summary, found, dearest, alone = self.session.final_message, None, 0.0, True
     try:
       for turn in range(READER_TURNS + 1):
         # one more look and the closing report must both still fit
         final = turn == READER_TURNS or self.usd + 2.5 * max(dearest, 0.01) > self.cap
         if self.usd >= self.cap:
           break
+        if alone and final:  # no room for part 1: at least look at the work
+          alone = False
+          self.say(self.their_work(""))
+        # part 1 may use half of the turns and half of the money
+        enough = alone and (turn >= READER_TURNS // 2 or self.usd + 1.5 * dearest > self.cap / 2)
         if final:
-          self.say("Stop checking now and report what you have confirmed, as the JSON object.")
+          self.say("Stop checking now and report what you have confirmed, as the JSON object with the problems list.")
+        elif enough:
+          self.say("Stop part 1 now. Write down the results you have, as the JSON object with the expected list.")
         was = self.usd
-        reply = await self.complete(tool_choice="none" if final else "auto")
+        reply = await self.complete(tool_choice="none" if final or enough else "auto")
         dearest = max(dearest, self.usd - was)
         if reply.text or reply.calls:
           self.messages.append(reply.message())
+        if alone and (enough or not reply.calls):
+          own = core.visible(reply.text)
+          self.count["reader_expected"] = len((final_json(own, "expected") or {}).get("expected", []))
+          alone = False
+          self.say(self.their_work(own))
+          continue
         if not reply.calls or final:
           found = final_json(core.visible(reply.text))
           if found is None and not final:

@@ -86,15 +86,18 @@ class Whole(unittest.TestCase):
   def tearDown(self):
     shutil.rmtree(self.d, ignore_errors=True)
 
-  def go(self, steps, reader=None, seconds=3600):
-    """steps: replies in order. reader: replies for the second engineer."""
+  def go(self, steps, reader=None, seconds=3600, alone=None):
+    """steps: replies in order. alone, reader: replies of the second engineer before and after seeing the work."""
     main, second = iter(steps), iter(reader or ['{"problems": [], "limits_seen": []}'])
+    first = iter(alone or ['{"expected": [], "must_have": []}'])
 
     def policy(body):
       system = body["messages"][0]["content"]
       if body["messages"][-1]["content"] == harness.core.SUMMARY_PROMPT:
         return "Notes: the load is worked out."
-      return next(second if "checking someone else's" in system else main)
+      if "checking someone else's" not in system:
+        return next(main)
+      return next(second if "THEIR DELIVERABLES" in json.dumps(body["messages"][2:]) else first)
 
     SCRIPT["policy"] = policy
     self.session = Session(self.task, self.d, seconds)
@@ -201,9 +204,80 @@ class Whole(unittest.TestCase):
     self.go([[("write_file", {"path": f"{self.d}/output/answer.json", "content": '{"note": "the load is 39 psf"}'})], limit,
              said("everything is fine here"), said("the load is 39 psf"), self.finish()])
     self.assertIn("these words are not in answer.json", self.told())
-    second = next(c for c in SCRIPT["calls"] if "checking someone else's" in c["messages"][0]["content"])
-    self.assertIn("NO PROGRAM BEHIND THEM", second["messages"][1]["content"])
-    self.assertIn("the load is 39 psf", second["messages"][1]["content"])
+    second = self.review()[-1]["messages"][-1]["content"]
+    self.assertIn("NO PROGRAM BEHIND THEM", second)
+    self.assertIn("the load is 39 psf", second)
+
+  def review(self):
+    """The calls of the second engineer."""
+    return [c for c in SCRIPT["calls"] if "checking someone else's" in c["messages"][0]["content"]]
+
+  def test_second_engineer_works_alone_first(self):
+    mine = '{"expected": [{"what": "load", "value": "38.6 psf", "source": "criteria.md"}], "must_have": ["load"]}'
+    look = [("bash", {"command": "cat criteria.md"})]
+    self.go([self.write(39), self.limit(), self.finish("The load is 39 psf.")], alone=[look, mine])
+    calls = self.review()
+    for c in calls[:2]:  # nothing of the answer before its own results are written down
+      self.assertNotIn("The load is 39 psf.", json.dumps(c["messages"]))
+      self.assertNotIn("PASS  load", json.dumps(c["messages"]))
+    after = calls[2]["messages"][-1]["content"]
+    self.assertIn("The load is 39 psf.", after)
+    self.assertIn("38.6 psf", after)
+    self.assertEqual((self.row()["reader_expected"], self.row()["reader_verdict"]), (1, 1))
+
+  def test_second_engineer_who_never_ends_part_one_still_sees_the_work(self):
+    look = [("bash", {"command": "true"})]
+    half = harness.READER_TURNS // 2
+    self.go([self.write(39), self.limit(), self.finish()], alone=[look] * half + ["Nothing yet."])
+    self.assertEqual(self.review()[half]["tool_choice"], "none")
+    self.assertEqual(self.row()["reader_verdict"], 1)
+
+  def test_written_answers_get_the_memo_questions(self):
+    self.go([self.write(39), self.limit(), self.finish()])
+    self.assertNotIn("THEIR ANSWER IS A WRITTEN ONE", self.told())
+    SCRIPT["calls"].clear()
+    self.task = f"Write {self.d}/output/memo.md"
+    memo = f"{self.d}/output/memo.md"
+    self.go([[("write_file", {"path": memo, "content": "Not approved."})], [("finish", {"deliverables": [memo], "summary": "x"})],
+             [("finish", {"deliverables": [memo], "summary": "x"})]])
+    self.assertIn("THEIR ANSWER IS A WRITTEN ONE", self.told())
+
+  def test_same_step_again_and_again_ends(self):
+    again = [("bash", {"command": "cat nothing-here"})]
+    out = self.go([self.write(39)] + [again] * harness.STALE_STOP + [again, "Load is 39 psf."])
+    self.assertEqual(out, "Load is 39 psf.")
+    self.assertIn("Doing it again will not help", self.told())
+    self.assertEqual((self.row()["stopped_looping"], self.row()["stale_most"]), (1, harness.STALE_STOP))
+
+  def test_going_round_in_a_circle_ends(self):
+    a, b = [("bash", {"command": "echo a"})], [("bash", {"command": "echo b"})]
+    self.assertEqual(self.go([a, b] * (1 + harness.STALE_STOP // 2) + ["Stopped."]), "Stopped.")
+    self.assertEqual(self.row()["stopped_looping"], 1)
+
+  def test_building_again_after_each_edit_is_no_loop(self):
+    build = [("bash", {"command": "echo built"})]
+    steps = [s for n in range(1, 21) for s in (self.write(n), build)]
+    self.go(steps + [self.limit(), self.finish()])
+    self.assertEqual((self.row()["stopped_looping"], self.row()["stale_most"], self.answer()), (0, 1, 20))
+    self.assertNotIn("Doing it again will not help", self.told())
+
+  def test_waiting_for_a_long_run_is_no_loop(self):
+    wait = [("bash", {"command": "sleep 0.01; echo still running"})]
+    self.go([self.write(39)] + [wait] * 20 + [self.limit(), self.finish()])
+    self.assertEqual(self.row()["stopped_looping"], 0)
+    self.go([self.write(39)] + [wait] * (harness.REPEAT_STOP + 1) + ["Gave up waiting."])
+    self.assertEqual(self.row()["stopped_looping"], 1)
+
+  def test_cards_are_listed_first_and_opened_when_asked(self):
+    self.go([[("open_card", {"card": "power-cables"})], [("open_card", {"card": "nothing"})], self.write(39), self.limit(), self.finish()])
+    start = SCRIPT["calls"][0]["messages"][0]["content"]
+    for name, (when, text) in harness.CARD.items():
+      self.assertIn(f"- {name}: {when}", start)
+      self.assertNotIn(text[-200:], start)
+    shown = [m["content"] for m in SCRIPT["calls"][2]["messages"] if m["role"] == "tool"]
+    self.assertTrue(shown[0].startswith("# Power cables"))
+    self.assertIn("error: no card 'nothing'", shown[1])
+    self.assertEqual(self.row()["cards"], 1)
 
   def row(self):
     return json.loads(next(x for x in reversed(self.session.logs) if x.startswith("METRIC "))[7:])
@@ -259,8 +333,8 @@ class Whole(unittest.TestCase):
     self.assertIn("these words are not in criteria.md", self.told())
 
   def test_effort_is_high_for_the_plan_and_for_repairs(self):
-    look = [("bash", {"command": "true"})]
-    self.go([look] * (harness.PLAN_TURNS + 1) + [self.write(55), self.limit(), self.finish(), self.write(30), self.finish()])
+    look = [[("bash", {"command": f"echo {n}"})] for n in range(harness.PLAN_TURNS + 1)]
+    self.go(look + [self.write(55), self.limit(), self.finish(), self.write(30), self.finish()])
     efforts = [c["reasoning_effort"] for c in SCRIPT["calls"]]
     self.assertEqual(efforts[0], "high")
     self.assertEqual(efforts[harness.PLAN_TURNS + 2], "medium")

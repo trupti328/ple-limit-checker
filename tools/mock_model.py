@@ -3,12 +3,15 @@
     python3 tools/mock_model.py 4000
 
 It writes a small stand-in where a practice task wants its file, so that the export can be tested. It can also answer a short prompt, create the small file the kit's smoke task asks for, call one MCP tool and
-save what it says, and hand in. Enough for `kit check`.
+save what it says, and hand in. Enough for `kit check`. Where it may not write, it tries other folders, and after a few
+tries it hands in without a file, so a free run always comes to an end.
 """
 import json
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TRIES = 4  # tool results after which it stops trying to save a file
 
 
 def example(shape, top=None, depth=0):
@@ -57,26 +60,33 @@ def decide(body):
   done = [m for m in messages if m["role"] == "tool"]
   named = re.search(r"file named `([\w.]+)`", task)
   path = "/app/" + (named.group(1) if named else "note.txt")
-  own = {"bash", "read_file", "write_file", "edit_file", "mcp_find", "mcp_call", "view_page", "record_limits",
+  own = {"bash", "read_file", "write_file", "edit_file", "mcp_find", "mcp_call", "view_page", "open_card", "record_limits",
          "set_check", "explain_limit", "run_checks", "finish"}
   served = [n for n in tools if n not in own]
   if served and not done:
     return [(served[0], {k: "x" for k in (tools[served[0]].get("parameters") or {}).get("required") or []})]
+  saved = re.search(r"stand-in saved (\S+)", " ".join(flat(m["content"]) for m in done))
+  kept = any("now holds" in flat(m["content"]) for m in done)
+  if len(done) >= TRIES and not saved and not kept:
+    return [("finish", {"deliverables": [], "summary": "No stand-in could be saved."})] if "finish" in tools else "done"
   wanted = re.search(r"/filesystem/[\w./-]+/output/submission\.zip", task)
-  if not named and "bash" in tools and not any("stand-in saved" in flat(m["content"]) for m in done):
+  if not named and "bash" in tools and not saved:
     place = f"Path({wanted.group(0)!r})" if wanted else (
         "next((p / 'output/solution.py' for p in box), Path('/app/output/memo.md'))" if "solution.py" in task else
         "next((p / 'submission/model.ifc' for p in box), Path('/app/output/memo.md'))" if "model.ifc" in task else
         "Path('/app/output/memo.md')")
     code = ("import zipfile\nfrom pathlib import Path\nbox = [p for p in sorted(Path('/app/files').glob('*')) if p.is_dir()]\n"
-            f"p = {place}\np.parent.mkdir(parents=True, exist_ok=True)\n"
-            "if p.suffix == '.zip':\n  with zipfile.ZipFile(p, 'w') as z: z.writestr('README.md', 'A stand-in from a free test run.')\n"
-            "else: p.write_text('# A stand-in from a free test run.\\n')\nprint('stand-in saved', p)")
+            f"for p in [{place}, Path.cwd() / 'output/memo.md', Path('/tmp/stand-in/memo.md')]:\n"
+            "  try:\n"
+            "    p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    if p.suffix == '.zip':\n      with zipfile.ZipFile(p, 'w') as z: z.writestr('README.md', 'A stand-in from a free test run.')\n"
+            "    else: p.write_text('# A stand-in from a free test run.\\n')\n"
+            "    print('stand-in saved', p)\n    break\n"
+            "  except OSError as e: print('not here:', type(e).__name__)")
     return [("bash", {"command": f"python3 - <<'PY'\n{code}\nPY"})]
   if not named and "bash" in tools:
-    saved = re.search(r"stand-in saved (\S+)", " ".join(flat(m["content"]) for m in done)).group(1)
-    return [("finish", {"deliverables": [saved], "summary": "A stand-in from a free test run."})] if "finish" in tools else "done"
-  if not any("now holds" in flat(m["content"]) for m in done):
+    return [("finish", {"deliverables": [saved.group(1)], "summary": "A stand-in from a free test run."})] if "finish" in tools else "done"
+  if not kept:
     words = re.sub(r"\n\[\d+ minutes left\]", "", flat(done[-1]["content"])).strip() if served else "HELLO"
     return [("write_file", {"path": path, "content": words + "\n"})]
   return [("finish", {"deliverables": [path], "summary": "done"})] if "finish" in tools else "done"

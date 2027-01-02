@@ -7,15 +7,17 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 ## How a task runs
 
 1. **Open every file.** A program saves the text of every page, marks drawings and scans that need eyes, lists each document's number, revision and date, and pulls out the sentences that set rules. This costs no tokens.
-2. **Decide which papers count.** The model reads the request and that list, and settles which document governs.
+2. **Start from a map, not a manual.** The model gets one page: how work is judged, the steps, where things are, and a list of cards. A card is one page on a kind of engineering work, with the order to work in, the usual traps, the helpers and the checks. It opens the one or two that fit, then settles which document governs.
 3. **List every limit, with its source.** Each limit names its document, clause and value, with a short quote. A program confirms that the quote is really there.
 4. **Save a complete first version early,** then calculate with tested helpers and search the allowed options with code.
 5. **Prove.** Check programs open the saved files, recompute the values, and pass or fail each limit. Each program is then run again with the deliverables hidden: a check that still passes proves nothing, and is refused. A limit that no program can test has to point to words that a program finds in the deliverable.
 6. **Gate.** `finish` opens every file, archives included, and runs every check again. A limit that fails twice has to be worked out another way.
-7. **Second look.** After the last improvement, a fresh conversation reads the sources and the final files. It sees none of the list except the limits with no program behind them. It has its own dollar limit, and a look that ends early counts as no verdict, never as no problems.
+7. **Second look, answer hidden.** After the last improvement, a fresh conversation first works out the key results from the sources alone. Only then does it get the files and the summary, and it compares the two. Of the list it sees only the limits with no program behind them. A written answer also gets 20 questions, such as whether the decision comes first and each figure stands beside its limit. The look has its own dollar limit, and one that ends early counts as no verdict, never as no problems.
 8. **Undo, and say so.** If a later edit breaks a limit, the last version that passed is put back. Any limit still not shown to be met is named in the final message.
 
 ## What keeps the cost down
+
+A stuck model repeats itself, and each repeat costs money. So the harness counts turns in a row that bring no new call and no new result: it warns after a few, and then ends the work on the best version there is. Running a program again after an edit does not count.
 
 Full thinking effort goes to the plan and to repairs, a lower one to routine steps. Long results are shortened and kept in a file. Each task has a money limit, and paid practice runs go one at a time and stop before the total in `budget.json`. The marking model's calls count toward it too. Each of these is an environment setting in `submission.yaml`, so its effect can be measured.
 
@@ -24,6 +26,7 @@ Full thinking effort goes to the plan and to repairs, a lower one to routine ste
 | File | What it does |
 | --- | --- |
 | `harness.py` | The limit list, the gate, the second engineer and the undo |
+| `knowledge/` | The map, the cards and the questions for written answers: general engineering only, nothing from any task |
 | `container/limitkit.py` | Engineering helpers and file checks that run inside the task container |
 | `core.py`, `taskbridge.py` | Google's sample agent loop and protocol client, unchanged (Apache-2.0) |
 | `tests/` | Free tests with a pretend model |
