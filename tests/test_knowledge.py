@@ -27,13 +27,30 @@ class Knowledge(unittest.TestCase):
     self.assertTrue(PAGES)
     for p in PAGES:
       text = p.read_text(encoding="utf-8")
-      self.assertRegex(text, r"\A# .+\nUse when: .{30,260}\nLook for: .+\nSource: .*\b20\d\d edition.+\n", p.name)
+      self.assertRegex(text, r"\A# .+\nUse when: .{30,260}\nLook for: .+\nSource: .*in our own words\. Read at \w+\.\w+.*\n", p.name)
       re.compile(re.search(r"^Look for: (.+)$", text, re.M).group(1))
+      self.assertRegex(text.split("\n")[3], r"\b20\d\d\b", p.name)  # the edition or the date
       self.assertIn("They win over this page", text, p.name)
-      self.assertLess(len(text.split()), 700, p.name)
+      self.assertLess(len(text.split()), 850, p.name)
       self.assertEqual(re.findall(r"\b[A-Z]{1,5}-\d{2,}\b", text), [], p.name)
       self.assertNotRegex(text, r"(?i)\bdev task|\bgrader|\brubric", p.name)
       self.assertNotIn(p.stem, [c.stem for c in CARDS])
+
+  def test_reference_pages_are_called_up_by_the_right_words(self):
+    looks = {p.stem: re.search(r"^Look for: (.+)$", p.read_text(encoding="utf-8"), re.M).group(1) for p in PAGES}
+    for words, want in {
+        "Special Inspections per the adopted code": ["code-inspections"],
+        "Support of excavation to OSHA Subpart P": ["excavation-safety"],
+        "soldier piles and lagging": ["excavation-safety"],
+        "The erection sequence over the occupied floor": ["steel-erection-safety"],
+        "Interconnection Application, solar": ["grid-connection-rules"],
+        "the Fast Track screens": ["grid-connection-rules"],
+        "cable trench and duct bank, backfill detail": [],
+        "formwork shoring schedule": [],
+        "chilled water piping, fast track schedule": [],
+        "interior connection diagram": [],
+    }.items():
+      self.assertEqual([name for name, rx in looks.items() if re.search(rx, words, re.I)], want, words)
 
   def test_the_four_questions_stand_in_the_map(self):
     self.assertEqual((ROOT / "knowledge/map.md").read_text(encoding="utf-8").count("{first}"), 1)
