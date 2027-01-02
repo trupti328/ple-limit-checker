@@ -7,7 +7,7 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 ## How a task runs
 
 1. **Open every file.** A program saves the text of every page, marks drawings and scans that need eyes, lists each document's number, revision and date, and pulls out the sentences that set rules. Documents and rules that share rare words with the question come first, and documents in several versions are listed side by side. This costs no tokens.
-2. **Start from a map, not a manual.** The model gets one page: how work is judged, the steps, where things are, and a list of cards. A card is one page on a kind of engineering work, with the order to work in, the usual traps, the helpers and the checks. It opens the one or two that fit, then settles which document governs.
+2. **Start from a map, not a manual.** The model gets one page: how work is judged, the steps, where things are, and a list of cards. A card is one page on a kind of engineering work, with the order to work in, the usual traps, the helpers and the checks. It opens the one or two that fit, then settles which document governs. What public codes ask is on reference pages, because a model recalls a code roughly and the test machine has no web. A program searches the documents for the words that call for a page, and names it to the solver and to the second engineer.
 3. **List every limit, with its source.** Each limit names its document, clause and value, with a short quote. A program confirms that the quote is really there.
 4. **Save a complete first version early,** then calculate with tested helpers and search the allowed options with code.
 5. **Prove.** Check programs open the saved files, recompute the values, and pass or fail each limit. Each program is then run again with the deliverables hidden: a check that still passes proves nothing, and is refused. A limit that no program can test has to point to words that a program finds in the deliverable.
@@ -28,7 +28,7 @@ Full thinking effort goes to the plan and to repairs, a lower one to routine ste
 | File | What it does |
 | --- | --- |
 | `harness.py` | The limit list, the gate, the second engineer and the undo |
-| `knowledge/` | The map, the cards and the questions for written answers: general engineering only, nothing from any task |
+| `knowledge/` | The map, the cards, the questions for written answers, and reference pages on what public codes ask (each names its edition and source): general engineering only, nothing from any task |
 | `container/limitkit.py` | Engineering helpers and file checks that run inside the task container |
 | `core.py`, `taskbridge.py` | Google's sample agent loop and protocol client, unchanged (Apache-2.0) |
 | `tests/` | Free tests with a pretend model |

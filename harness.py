@@ -84,9 +84,23 @@ def load_cards() -> dict[str, tuple[str, str]]:
 
 
 CARD = load_cards()
+
+
+def load_references() -> dict[str, tuple[str, str, str]]:
+  """Reads the reference pages: name -> (when to use it, the words in a project's documents that call for it, the page)."""
+  pages = {}
+  for path in sorted((KNOWLEDGE / "reference").glob("*.md")):
+    text = path.read_text(encoding="utf-8").strip()
+    when, words = (re.search(rf"^{part}: (.+)$", text, re.M) for part in ("Use when", "Look for"))
+    pages[path.stem] = (when.group(1), words.group(1), re.sub(r"^Look for: .+\n", "", text, flags=re.M))
+  return pages
+
+
+REFERENCE = load_references()
 FIRST = (KNOWLEDGE / "first_questions.md").read_text(encoding="utf-8").strip()  # one text for the solver, the gate and the reader
 GUIDE = "\n\n" + (KNOWLEDGE / "map.md").read_text(encoding="utf-8").strip().replace("{box}", BOX).replace("{first}", FIRST).replace(
-    "{cards}", "\n".join(f"- {name}: {when}" for name, (when, _) in CARD.items()) if CARDS else "(none in this run)")
+    "{cards}", "\n".join(f"- {name}: {when}" for name, (when, _) in CARD.items()) if CARDS else "(none in this run)").replace(
+    "{references}", "\n".join(f"- {name}: {page[0]}" for name, page in REFERENCE.items()) if CARDS else "(none in this run)")
 MEMO_POINTS = (KNOWLEDGE / "memo_points.md").read_text(encoding="utf-8").strip()
 WRITTEN = (".md", ".txt", ".docx", ".doc", ".pdf", ".rtf", ".html", ".eml")
 
@@ -137,9 +151,10 @@ TOOLS = [
     core.tool(
         "open_card",
         "Read a one-page card for a kind of engineering work: the order to work in, the usual traps, the helpers and the"
-        " checks. Open the one or two that fit, before you plan.",
+        " checks. Open the one or two that fit, before you plan. It also opens the reference pages, which say what codes ask: "
+        + ", ".join(REFERENCE) + ".",
         ["card"],
-        card={"type": "string", "enum": list(CARD)},
+        card={"type": "string", "enum": [*CARD, *REFERENCE]},
     ),
     core.tool(
         "record_limits",
@@ -466,7 +481,8 @@ class LimitAgent(core.Agent):
                   "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0, "reader_verdict": -1, "hollow": 0,
                   "by_reading": 0, "changed_after_reader": 0, "compactions": 0, "cards": 0, "reader_expected": 0,
                   "stale_most": 0, "stopped_looping": 0, "outages": 0, "cut_short": 0,
-                  "reader_decides": 0, "reader_answers": 0}
+                  "reader_decides": 0, "reader_answers": 0, "references": 0}
+    self.pages = ""  # the reference pages that this project's documents call for
     self.seen: dict[str, set[int]] = {}  # call -> results it has given
     self.stale = self.repeats = 0  # turns in a row that brought nothing new
     self.replies = self.outages = 0  # answers from the model; failures since the last one
@@ -479,6 +495,22 @@ class LimitAgent(core.Agent):
                    and (LIMITS and CARDS or t["function"]["name"] != "open_card")]
 
   # ---------------------------------------------------------------- start
+  async def find_references(self) -> None:
+    """A program, not the model, notices which reference pages the documents call for."""
+    if not (LIMITS and CARDS and REFERENCE):
+      return
+    words = json.dumps({name: page[1] for name, page in REFERENCE.items()})
+    try:
+      r = await self.session.exec(f"python3 {KIT} mentions {BOX} {shlex.quote(words)}", 120)
+      hits = json.loads(r["output"]) if r["exit_code"] == 0 else {}
+    except (taskbridge.TaskError, ValueError) as exc:  # the work goes on without it
+      await self.session.log(f"reference pages: {exc}")
+      hits = {}
+    self.count["references"] = len(hits)
+    if hits:
+      self.pages = ("\n\nREFERENCE PAGES THAT FIT THESE DOCUMENTS. Open them with open_card, and take what the code asks from there,"
+                    " not from memory:\n" + "\n".join(f'- {name}, because {file} says "{said}"' for name, (said, file) in hits.items()))
+
   async def setup(self) -> str:
     """Puts the helpers in the container and returns a map of the project."""
     try:
@@ -499,6 +531,7 @@ class LimitAgent(core.Agent):
       if r["exit_code"] != 0:
         await self.session.log(f"intake failed: {(r['output'] or '')[-300:]}")
         return ""
+      await self.find_references()
       text, _, counts = (r["output"] or "").rpartition("COUNTS ")
       try:
         self.count.update(json.loads(counts))
@@ -524,7 +557,7 @@ class LimitAgent(core.Agent):
       system += GUIDE.replace("{box}", BOX)
     first = self.session.instruction
     if project:
-      first += "\n\n---\nOverview of the project files, made by a program before you started:\n" + project
+      first += "\n\n---\nOverview of the project files, made by a program before you started:\n" + project + self.pages
     self.messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
     nudges, head = 0, ""
     while True:
@@ -735,10 +768,10 @@ class LimitAgent(core.Agent):
       return f"error: {type(exc).__name__}: {exc}"
 
   async def open_card(self, card: str) -> str:
-    if card not in CARD:
-      return f"error: no card {card!r}. There are: {', '.join(CARD)}"
+    if card not in CARD and card not in REFERENCE:
+      return f"error: no card {card!r}. There are: {', '.join([*CARD, *REFERENCE])}"
     self.count["cards"] += 1
-    return CARD[card][1]
+    return CARD[card][1] if card in CARD else REFERENCE[card][2]
 
   async def record_limits(self, limits: Any) -> str:
     return await self.book.record(limits)
@@ -851,7 +884,7 @@ class LimitAgent(core.Agent):
         self.asked_first = True
         return ("Every check passed, and this version is kept. Your answer is a written one, and checks cannot see whether it"
                 " rests on the right ground. Open the saved files and answer these four questions from the records, each with"
-                f" the document it comes from:\n\n{FIRST}\n\nWhere an answer changes the decision, correct the decision and"
+                f" the document it comes from:\n\n{FIRST}{self.pages}\n\nWhere an answer changes the decision, correct the decision and"
                 " every table, figure and condition that rests on it. Where the files already hold up, change nothing. Then"
                 " call finish again; a second engineer reads the final version.")
     elif self.best:
@@ -1040,7 +1073,7 @@ class Reader(LimitAgent):
     """The second part: their files and summary, beside the results the reader worked out alone."""
     return ("PART 2. THEIR WORK\n\nTHEIR DELIVERABLES\n" + ("\n".join(self.paths) or "(see the task for where they belong)")
             + "\n\nTHEIR SUMMARY\n" + self.session.final_message + self.claims()
-            + "\n\nFOUR QUESTIONS THAT CAN OVERTURN AN ANSWER. Put them to the files first:\n" + FIRST
+            + "\n\nFOUR QUESTIONS THAT CAN OVERTURN AN ANSWER. Put them to the files first:\n" + FIRST + self.owner.pages
             + ("\n\n" + MEMO_POINTS if written(self.paths) else "")
             + "\n\nYOUR OWN RESULTS FROM PART 1\n" + (core.clip(own, 8000) or "(none written down)")
             + "\n\nCompare the two, then end with the JSON object that has the problems list.")

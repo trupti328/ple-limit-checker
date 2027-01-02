@@ -21,6 +21,10 @@ Answer them before you calculate, and let the answer, its tables and its conditi
 
 ## Cards, one page each, read with open_card
 {cards}
+
+Reference pages on what codes ask, read with open_card too:
+{references}
+
 A card is help, not a condition. When none fits, work by the method above: the question and the project's documents decide. The project's own method, tables and edition always win over a card or a helper.
 
 ## Habits

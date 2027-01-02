@@ -310,6 +310,35 @@ class Whole(unittest.TestCase):
     self.assertLess(asked[0], read[0])
     self.assertTrue(pathlib.Path(memo).read_text().startswith("Held"))
 
+  def test_page_on_the_code_is_named_to_everyone_when_the_documents_call_for_it(self):
+    (pathlib.Path(self.d) / "notes.md").write_text("Work follows the International\nBuilding Code as adopted here.")
+    self.task = f"Write {self.d}/output/memo.md"
+    memo = f"{self.d}/output/memo.md"
+    done = [("finish", {"deliverables": [memo], "summary": "x"})]
+    limit = [("record_limits", {"limits": [{"id": "load", "must": "load <= 40 psf", "document": "criteria.md", "quote": "must not exceed 40 psf"}]}),
+             ("explain_limit", {"id": "load", "file": memo, "words": "the load stays below 40 psf", "how_confirmed": "it gives the limit"})]
+    self.go([[("open_card", {"card": "code-inspections"})],
+             [("write_file", {"path": memo, "content": "Held: the load stays below 40 psf."})], limit, done, done])
+    named = '- code-inspections, because '
+    calls = SCRIPT["calls"]
+    self.assertIn(named, calls[0]["messages"][1]["content"])
+    self.assertIn('says \\"International Building Code\\"', json.dumps(calls[0]["messages"][1]))
+    asked = next(c for c in calls if "answer these four questions" in json.dumps(c["messages"][-1]))
+    self.assertIn(named, json.dumps(asked["messages"][-1]))
+    reader = [c for c in calls if "checking someone else's" in c["messages"][0]["content"]]
+    self.assertIn(named, json.dumps(reader[-1]["messages"][2:]))
+    self.assertIn("open_card", [t["function"]["name"] for t in reader[0]["tools"]])
+    page = next(m["content"] for m in calls[1]["messages"] if m["role"] == "tool")
+    self.assertIn("Continuous: materials, procedure, densities", page)
+    self.assertNotIn("Look for:", page)
+    self.assertEqual((self.row()["references"], self.row()["cards"]), (1, 1))
+
+  def test_page_on_the_code_is_not_named_without_cause(self):
+    self.go([self.write(39), self.limit(), self.finish()])
+    self.assertNotIn("REFERENCE PAGES THAT FIT", self.told())
+    self.assertIn("- code-inspections: work is accepted", SCRIPT["calls"][0]["messages"][0]["content"])
+    self.assertEqual(self.row()["references"], 0)
+
   def test_design_files_are_not_asked_the_written_questions(self):
     self.go([self.write(39), self.limit(), self.finish()])
     self.assertNotIn("answer these four questions", self.told())

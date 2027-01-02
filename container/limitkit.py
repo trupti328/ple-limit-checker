@@ -1313,6 +1313,23 @@ def unpack(path):
     return out
 
 
+def mentions(store, patterns):
+    """Which of these patterns do the task and its documents use? Returns {name: [the words found, the file]}, first hit only."""
+    texts = [os.path.join(store, "work", "question.txt")]
+    texts += [os.path.join(store, "text", n) for n in sorted(os.listdir(os.path.join(store, "text")))]
+    hits = {}
+    for path in texts:
+        if len(hits) == len(patterns) or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            body = " ".join(f.read().split())  # a term may be broken over two lines
+        for name, rx in patterns.items():
+            m = None if name in hits else re.search(rx, body, re.I)
+            if m:
+                hits[name] = [m.group(0), os.path.basename(path)]
+    return hits
+
+
 def shown(path, quote):
     """Does a deliverable really contain these words? Returns (state, words): ok, missing or picture."""
     if not os.path.exists(path):
@@ -1550,6 +1567,8 @@ def main(argv):
     elif cmd == "shown":
         with open(args[0], encoding="utf-8") as f:
             print(json.dumps([shown(*row) for row in json.load(f)]))
+    elif cmd == "mentions":
+        print(json.dumps(mentions(args[0], json.loads(args[1]))))
     elif cmd == "ghost":
         ghost(args[0], args[1:])
     elif cmd == "audit":
