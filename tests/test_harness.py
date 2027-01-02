@@ -88,7 +88,8 @@ class Whole(unittest.TestCase):
 
   def go(self, steps, reader=None, seconds=3600, alone=None):
     """steps: replies in order. alone, reader: replies of the second engineer before and after seeing the work."""
-    main, second = iter(steps), iter(reader or ['{"problems": [], "limits_seen": []}'])
+    main, second = iter(steps), iter(reader or [json.dumps({"problems": [], "limits_seen": [], "questions": [
+        {"number": n, "answer": "holds", "proof": "their words and the record"} for n in (1, 2, 3, 4)]})])
     first = iter(alone or ['{"expected": [], "must_have": []}'])
 
     def policy(body):
@@ -315,12 +316,31 @@ class Whole(unittest.TestCase):
     self.assertIn("FOUR QUESTIONS THAT CAN OVERTURN AN ANSWER", self.told())
 
   def test_problem_that_decides_comes_first_and_is_marked(self):
-    found = json.dumps({"problems": [{"what": "a date is off", "hard_limit": True},
+    found = json.dumps({"problems": [*({"what": f"slip {n}"} for n in range(5)), {"what": "a date is off", "hard_limit": True},
                                      {"what": "the test is for other ground", "hard_limit": False, "decides": True}]})
     self.go([self.write(39), self.limit(), self.finish(), self.write(38), self.finish()], [found])
     self.assertIn("1. THIS DECIDES THE ANSWER. the test is for other ground", self.told())
     self.assertIn("2. a date is off", self.told())
-    self.assertEqual((self.row()["reader_problems"], self.row()["reader_decides"]), (2, 1))
+    self.assertIn("slip 2", self.told())
+    self.assertEqual((self.row()["reader_problems"], self.row()["reader_decides"]), (2 + harness.SMALL_PROBLEMS, 1))
+
+  def test_second_engineer_has_to_answer_the_four_questions(self):
+    self.task = f"Write {self.d}/output/memo.md"
+    memo = f"{self.d}/output/memo.md"
+    done = [("finish", {"deliverables": [memo], "summary": "x"})]
+    four = [{"number": n, "answer": "fails" if n == 2 else "holds", "proof": f"proof number {n} from the record"} for n in (1, 2, 3, 4)]
+    self.go([[("write_file", {"path": memo, "content": "Held."})], done, done, done, done],
+            ['{"problems": []}', json.dumps({"questions": four, "problems": []})])
+    self.assertIn("Question 1, 2, 3, 4 of the four has no answer", self.told())
+    self.assertIn("1. THIS DECIDES THE ANSWER. Question 2 of the four fails", self.told())
+    self.assertEqual((self.row()["reader_answers"], self.row()["reader_decides"]), (4, 1))
+
+  def test_second_engineer_is_reminded_only_once(self):
+    self.task = f"Write {self.d}/output/memo.md"
+    memo = f"{self.d}/output/memo.md"
+    done = [("finish", {"deliverables": [memo], "summary": "x"})]
+    self.go([[("write_file", {"path": memo, "content": "Held."})], done, done, done], ['{"problems": []}'] * 2)
+    self.assertEqual((self.row()["reader_answers"], self.row()["reader_verdict"]), (0, 1))
 
   def test_same_step_again_and_again_ends(self):
     again = [("bash", {"command": "cat nothing-here"})]

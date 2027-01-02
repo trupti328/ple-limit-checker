@@ -46,6 +46,7 @@ READER_OUTPUT = _int("READER_OUTPUT", 16_000)  # most tokens in one of its repli
 # Thinking is the largest cost. Full effort goes to the plan and to fixing what failed, the routine one to the rest.
 ROUTINE_EFFORT = os.environ.get("ROUTINE_EFFORT") or "medium"
 PLAN_TURNS = _int("PLAN_TURNS", 14)  # first model calls, at full effort
+SMALL_PROBLEMS = 3  # most matters of detail that the second engineer may send back
 FIX_TURNS = _int("FIX_TURNS", 6)  # model calls at full effort after work is sent back
 RESULT_CHARS = _int("RESULT_CHARS", 16_000)  # the part of a tool result the model is shown; the rest stays in a file
 READER = os.environ.get("READER", "1") != "0"
@@ -109,11 +110,14 @@ file, name, format, unit and rounding rule too. Be quick: the results that matte
 PART 2. THEIR WORK. You then get their files and summary. Open the files. Compare each of your results with theirs. Where \
 they differ, find out who is right by going back to the source; you can be wrong too. First look for what would overturn the \
 decision, with the four questions you are given, in the files themselves: one table, footnote or condition that says less \
-than the decision is such a problem. Mark these "decides": true and put them first. Then look hardest at units, superseded \
+than the decision is such a problem. Answer each of the four by its number, "holds" or "fails", with the words from their \
+files and from the record that prove it; "fails" when you find no such words. Mark what fails as a problem with \
+"decides": true, and put it first. Only then look hardest at units, superseded \
 documents, sign, which load or case governs, sums that do not add up, and required items that are missing. Report only \
 problems you have confirmed with evidence. A matter of style is not a problem, and a date, name or typing slip counts only \
 when someone would act wrongly on it. End with one JSON object and nothing after it:
-{{"problems": [{{"what": "...", "where": "file and place", "evidence": "the numbers or the quoted rule", \
+{{"questions": [{{"number": 1, "answer": "holds or fails", "proof": "their words, and the record's words"}}], \
+"problems": [{{"what": "...", "where": "file and place", "evidence": "the numbers or the quoted rule", \
 "hard_limit": true, "decides": false}}], "limits_seen": ["each hard limit in a few words"]}}
 Use an empty list when you confirmed no problem."""
 
@@ -219,6 +223,25 @@ def written(paths: list[str]) -> bool:
 def decides(problem: dict[str, Any]) -> bool:
   """Whether the reader says that this problem overturns the answer."""
   return str(problem.get("decides")).lower() == "true"
+
+
+def answered(found: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+  """The reader's answers to the four questions, by number. One without an answer or a proof does not count."""
+  rows = (found or {}).get("questions")
+  return {str(q.get("number")).strip(): q for q in (rows if isinstance(rows, list) else []) if isinstance(q, dict)
+          and re.match(r"(?i)\W*(holds|fails)\b", str(q.get("answer"))) and len(str(q.get("proof") or "").split()) > 2}
+
+
+def found_problems(found: dict[str, Any] | None) -> list[dict[str, Any]]:
+  """The reader's problems, worst first. A question that fails is one, also when the reader left it out of the list."""
+  problems = [p for p in (found or {}).get("problems", []) if isinstance(p, dict) and p.get("what")]
+  failed = [q for q in answered(found).values() if "fails" in str(q["answer"]).lower()]
+  if len(failed) > sum(map(decides, problems)):
+    problems += [{"what": f"Question {q.get('number')} of the four fails", "where": "the whole answer", "evidence": q["proof"],
+                  "hard_limit": True, "decides": True} for q in failed]
+  problems.sort(key=lambda p: (not decides(p), not p.get("hard_limit")))
+  heavy = [p for p in problems if decides(p) or p.get("hard_limit")]
+  return (heavy + problems[len(heavy):][:SMALL_PROBLEMS])[:12]
 
 
 def VERDICT(line: str) -> re.Match[str] | None:  # pylint: disable=invalid-name
@@ -443,7 +466,7 @@ class LimitAgent(core.Agent):
                   "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0, "reader_verdict": -1, "hollow": 0,
                   "by_reading": 0, "changed_after_reader": 0, "compactions": 0, "cards": 0, "reader_expected": 0,
                   "stale_most": 0, "stopped_looping": 0, "outages": 0, "cut_short": 0,
-                  "reader_decides": 0}
+                  "reader_decides": 0, "reader_answers": 0}
     self.seen: dict[str, set[int]] = {}  # call -> results it has given
     self.stale = self.repeats = 0  # turns in a row that brought nothing new
     self.replies = self.outages = 0  # answers from the model; failures since the last one
@@ -847,7 +870,7 @@ class LimitAgent(core.Agent):
         return ("Every check passed. A second engineer worked out the key results first, then read your files and reported the"
                 f" problems below. They can be wrong too.\n\n{listed}{extra}\n\nTest each one against the source. Fix"
                 " the real ones. One that decides the answer is fixed only when the decision, every table and every condition"
-                " say the same; a caveat or the word provisional beside the old result is no correction. Add any missed hard limit"
+                " say the same; a caveat beside the old result, or a new name for it, is no correction. Add any missed hard limit"
                 " with record_limits and set_check, and leave correct work alone. Then call finish again.")
     if self.reviewed and await self.stamp(paths) != self.reviewed:
       self.count["changed_after_reader"] = 1
@@ -901,12 +924,12 @@ class LimitAgent(core.Agent):
     self.count["reader_expected"] = reader.count["reader_expected"]
     for k in ("prompt_tokens", "cached_tokens", "output_tokens", "thinking_tokens"):
       self.count[k] += reader.count[k]
-    problems = [p for p in (found or {}).get("problems", []) if isinstance(p, dict) and p.get("what")]
-    problems.sort(key=lambda p: (not decides(p), not p.get("hard_limit")))
+    problems = found_problems(found)
+    self.count["reader_answers"] = len(answered(found))
     self.count["reader_decides"] = sum(map(decides, problems))
     self.count["reader_verdict"] = 0 if found is None else 1
     await self.session.log(f"reader: {'no verdict' if found is None else f'{len(problems)} problems'}, ${reader.usd:.2f}")
-    return problems[:12]
+    return problems
 
   async def wrap_up(self, why: str) -> str:
     """Ends the task when time or money runs out, on the best version there is."""
@@ -1030,6 +1053,7 @@ class Reader(LimitAgent):
          + "\n\nStart with part 1."},
     ]
     summary, found, dearest, alone = self.session.final_message, None, 0.0, True
+    reminded = not written(self.paths)  # for a design the four questions may stay open
     try:
       for turn in range(READER_TURNS + 1):
         # one more look and the closing report must both still fit
@@ -1060,6 +1084,12 @@ class Reader(LimitAgent):
           found = final_json(core.visible(reply.text))
           if found is None and not final:
             self.say("End with the JSON object described in your instructions.")
+            continue
+          open_ones = [n for n in re.findall(r"^(\d)\. ", FIRST, re.M) if n not in answered(found)]
+          if open_ones and not reminded and not final:
+            reminded = True
+            self.say(f"Question {', '.join(open_ones)} of the four has no answer with a proof yet. Settle it in their files and"
+                     " in the record, then send the whole JSON object again, with all four under questions.")
             continue
           break
         pictures = []
