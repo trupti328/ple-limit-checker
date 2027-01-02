@@ -57,6 +57,8 @@ STALE_WARN = _int("STALE_WARN", 3)  # same calls, same results: say so
 STALE_STOP = _int("STALE_STOP", 8)  # and then end the work
 REPEAT_STOP = _int("REPEAT_STOP", 30)  # same calls, even if the results differ or they only wait
 WAITS = re.compile(r"\b(sleep|wait)\b")
+# Seconds to wait when the model service stays down after the sample's own retries of about four minutes
+PATIENCE = [int(x) for x in (os.environ.get("PATIENCE") or "300,600,900").split(",")]
 # dollars per million tokens: input, output, cached input
 PRICES = {
     "gemini-helium": (1.5, 7.5, 0.075), "gemini-4-neon": (3, 15, 0.15), "gemini-4-hydrogen": (1.5, 7.5, 0.075),
@@ -423,9 +425,10 @@ class LimitAgent(core.Agent):
     self.count = {"prompt_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "file_problems": 0,
                   "reader_problems": 0, "reader_usd": 0.0, "unsourced": 0, "reader_verdict": -1, "hollow": 0,
                   "by_reading": 0, "changed_after_reader": 0, "compactions": 0, "cards": 0, "reader_expected": 0,
-                  "stale_most": 0, "stopped_looping": 0}
+                  "stale_most": 0, "stopped_looping": 0, "outages": 0, "cut_short": 0}
     self.seen: dict[str, set[int]] = {}  # call -> results it has given
     self.stale = self.repeats = 0  # turns in a row that brought nothing new
+    self.replies = self.outages = 0  # answers from the model; failures since the last one
     self.reviewed = ""  # fingerprint of the files the second engineer saw
     self.asked_cheaper = False
     self.warned: set[str] = set()
@@ -494,6 +497,11 @@ class LimitAgent(core.Agent):
         return await self.wrap_up("Time is almost up, and the model is not answering.")
       except core.CutOff:
         return await self.wrap_up("Time is almost up.")
+      except openai.OpenAIError as exc:
+        if await self.wait_out(exc):
+          continue
+        raise  # solve() hands in what is saved
+      self.replies, self.outages = self.replies + 1, 0
       arguments = [core.parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         self.messages.append(reply.message())
@@ -885,6 +893,43 @@ class LimitAgent(core.Agent):
       pass
     return text
 
+  async def wait_out(self, exc: Exception) -> bool:
+    """Waits while the model service is down. Returns False when waiting cannot help or there is no time for it."""
+    refused = isinstance(exc, core.StreamBadRequest) or (
+        isinstance(exc, openai.APIStatusError) and exc.status_code < 500 and exc.status_code not in (408, 409, 429))
+    left = self.session.time_left()
+    if refused or self.outages >= len(PATIENCE):
+      return False
+    wait = PATIENCE[self.outages]
+    if left is not None and left - wait < self.finish_margin + 60:
+      return False
+    self.outages += 1
+    self.count["outages"] += 1
+    await self.session.log(f"the model service is down ({type(exc).__name__}); trying again in {wait}s")
+    await asyncio.sleep(wait)
+    return True
+
+  async def hand_over(self, exc: Exception) -> str:
+    """Hands in what is saved when the work cannot go on, without asking the model for anything."""
+    self.count["cut_short"] = 1
+    await self.session.log(f"cut short: {type(exc).__name__}: {str(exc)[:300]}")
+    there: list[str] = []
+    try:
+      await self.book.run_all()
+      if self.best and self.book.failing():
+        await self.restore()
+      named = sorted(set(self.best + self.book.outputs + self.named_outputs([])))
+      if named:
+        r = await self.session.exec("ls -d " + " ".join(shlex.quote(p) for p in named) + " 2>/dev/null", 60)
+        there = [p for p in named if p in (r["output"] or "").split("\n")]
+    except (taskbridge.TaskError, KeyError):
+      pass  # the container may be gone too; say what there is to say
+    self.session.final_message = self.session.final_message or (
+        "The work was cut short by a fault before it was finished, so this is the last saved state. Nobody has reviewed it."
+        + ("\n\nSaved files:\n" + "\n".join(f"- {p}" for p in there) if there else ""))
+    self.disclose()
+    return self.session.final_message
+
   async def compact(self, force: bool = False) -> bool:
     """Shortens the history, then puts the limit list back, so that it is never lost with the old turns."""
     done = await super().compact(force)
@@ -1017,6 +1062,12 @@ async def solve(session: taskbridge.Session) -> str:
   agent = LimitAgent(session)
   try:
     return await agent.run()
+  except taskbridge.Cancelled:
+    raise
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    if not agent.replies:
+      raise  # nothing was done; an honest error lets the evaluator start the task again
+    return await agent.hand_over(exc)
   finally:
     print(agent.metrics(), file=sys.stderr)
     try:

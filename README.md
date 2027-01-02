@@ -15,6 +15,8 @@ An engineering agent for [Physical-Engineering's Last Exam](https://www.kaggle.c
 7. **Second look, answer hidden.** After the last improvement, a fresh conversation first works out the key results from the sources alone. Only then does it get the files and the summary, and it compares the two. Of the list it sees only the limits with no program behind them. A written answer also gets 20 questions, such as whether the decision comes first and each figure stands beside its limit. The look has its own dollar limit, and one that ends early counts as no verdict, never as no problems.
 8. **Undo, and say so.** If a later edit breaks a limit, the last version that passed is put back. Any limit still not shown to be met is named in the final message.
 
+9. **Survive a fault.** When the model service stays down, the agent waits up to half an hour. If that does not help, it hands in the last saved work and says that it was cut short.
+
 ## What keeps the cost down
 
 A stuck model repeats itself, and each repeat costs money. So the harness counts turns in a row that bring no new call and no new result: it warns after a few, and then ends the work on the best version there is. Running a program again after an edit does not count.
@@ -34,7 +36,7 @@ Full thinking effort goes to the plan and to repairs, a lower one to routine ste
 
 ## What is not here
 
-The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores and the harness's own counters. Nothing else leaves the runner. `tools/check_export.py` compares what a run would hand in with the task's own files. `tools/check_public.py` fails the build if practice data is ever committed.
+The contest's practice data may not be published. So this repository holds no task files or run logs, and a practice run shows only its scores and the harness's own counters. Nothing else leaves the runner. `tools/check_export.py` compares what a run would hand in with the task's own files, and clears only files whose content is this agent's own work. `tools/check_public.py` fails the build if practice data is ever committed.
 
 ## Scores
 

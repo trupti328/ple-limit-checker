@@ -145,7 +145,7 @@ jobs:
           said() { "$@" >> ../run.log 2>&1 && echo 1 || echo 0; }
           made=$(said uv run python -m kit artifacts ../handin --from "$run")
           rm -f ../handin/artifacts/*/trajectory.json
-          python3 ../entry/tools/check_export.py ../handin/artifacts "$TASK" "$(ls -d ~/.cache/plebench/tasks/*/tasks/"$TASK" | head -n 1)" || true
+          python3 ../entry/tools/check_export.py ../handin/artifacts "$TASK" "$(ls -d ~/.cache/plebench/tasks/*/tasks/"$TASK" | head -n 1)" ../handin/artifacts/cleared.txt || true
           valid=$(said uv run python -m kit artifacts ../handin)
           git -C ../handin add -A
           public=$(said python3 ../entry/tools/check_public.py ../handin)

@@ -212,6 +212,52 @@ class Whole(unittest.TestCase):
     """The calls of the second engineer."""
     return [c for c in SCRIPT["calls"] if "checking someone else's" in c["messages"][0]["content"]]
 
+  def broken(self, when, steps, error=None):
+    """Runs the steps with a model service that fails at the given calls."""
+    real, calls, old = harness.LimitAgent.complete, [0], harness.PATIENCE
+    async def complete(agent, *a, **k):
+      calls[0] += 1
+      if calls[0] in when:
+        raise error or harness.openai.OpenAIError("service down")
+      return await real(agent, *a, **k)
+    harness.LimitAgent.complete, harness.PATIENCE = complete, [0, 0]
+    try:
+      return self.go(steps)
+    finally:
+      harness.LimitAgent.complete, harness.PATIENCE = real, old
+
+  def test_short_outage_is_waited_out(self):
+    out = self.broken({2, 3}, [self.write(39), self.limit(), self.finish("39 psf")])
+    self.assertEqual((out, self.row()["outages"], self.row()["cut_short"]), ("39 psf", 2, 0))
+
+  def test_long_outage_hands_in_what_is_saved(self):
+    out = self.broken(range(3, 99), [self.write(55), self.limit()])
+    self.assertIn(f"- {self.d}/output/answer.json", out)
+    self.assertIn("Not shown to be met:\n- load <= 40 psf", out)
+    self.assertEqual((self.answer(), self.row()["cut_short"]), (55, 1))
+
+  def test_refused_call_is_not_waited_for(self):
+    self.broken(range(3, 99), [self.write(39), self.limit()], harness.core.StreamBadRequest("400"))
+    self.assertEqual((self.row()["outages"], self.row()["cut_short"]), (0, 1))
+
+  def test_task_that_never_started_is_an_error(self):
+    with self.assertRaises(harness.openai.OpenAIError):
+      self.broken(range(1, 99), [])
+
+  def test_fault_in_the_harness_still_hands_in(self):
+    real = harness.LimitAgent.reminder
+    async def reminder(agent):
+      if agent.turns > 2:
+        raise taskbridge.TaskError("container hiccup")
+      return ""
+    harness.LimitAgent.reminder = reminder
+    try:
+      out = self.go([self.write(39), self.limit(), self.write(38)])
+    finally:
+      harness.LimitAgent.reminder = real
+    self.assertIn("answer.json", out)
+    self.assertEqual(self.answer(), 38)
+
   def test_second_engineer_works_alone_first(self):
     mine = '{"expected": [{"what": "load", "value": "38.6 psf", "source": "criteria.md"}], "must_have": ["load"]}'
     look = [("bash", {"command": "cat criteria.md"})]

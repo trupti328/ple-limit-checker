@@ -93,6 +93,38 @@ class PublicOutput(unittest.TestCase):
             (out / ".apps_data/db").write_text("x")
             self.assertFalse(check_export.own_work(look()))
 
+    def test_only_compared_content_may_be_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, task = pathlib.Path(tmp) / "repo", pathlib.Path(tmp) / "task"
+            out = repo / "artifacts/some-task/files/filesystem/output"
+            out.mkdir(parents=True), task.mkdir()
+            source = "\n".join(f"{i}. The contractor shall test cable {i} before it is energized, and keep the record on site." for i in range(40))
+            (task / "spec.md").write_text(source)
+            git = lambda *a: subprocess.run(["git", "-C", repo, *a], check=True, capture_output=True)
+            git("init", "-q")
+
+            def verdict():
+                subprocess.run([sys.executable, ROOT / "tools/check_export.py", repo / "artifacts", "some-task", task,
+                                repo / "artifacts/cleared.txt"], capture_output=True)
+                git("add", "-A")
+                return subprocess.run([sys.executable, ROOT / "tools/check_public.py", repo], capture_output=True).returncode
+            (out / "memo.md").write_text("Not approved. The second test is missing.")
+            self.assertEqual(verdict(), 0)
+            (out / "memo.md").write_text(source)  # the same name, but the task's own text
+            self.assertEqual(verdict(), 1)
+            (out / "memo.md").write_text("Not approved.")
+            self.assertEqual(verdict(), 0)
+            (out / "spec.md").write_text(source)
+            self.assertEqual(verdict(), 1)
+            (out / "spec.md").unlink()
+            (out / ".apps_data").mkdir()
+            (out / ".apps_data/db").write_text("x")
+            self.assertEqual(verdict(), 1)
+
+    def test_cleared_list_is_kept_out_of_the_harness(self):
+        self.assertTrue(check_public.CLEARED.startswith("artifacts/"))
+        self.assertIn(f"../handin/{check_public.CLEARED}", (ROOT / ".github/workflows/dev-run.yml").read_text())
+
     def test_prices_match_the_agent(self):
         self.assertIn(f'"gemini-helium": {pack_result.PRICES}', (ROOT / "harness.py").read_text())
 

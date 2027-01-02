@@ -4,7 +4,10 @@ The contest wants each practice task's finished files committed. Some tasks also
 files, which may not be published. This opens the exported folder, zips included, and compares it with the task's
 own files. It prints numbers only, and exits 1 when anything in the folder came from the task.
 
-Usage: check_export.py ARTIFACTS_DIR TASK_ID TASK_FOLDER
+Some tasks may save under any name, so a path alone cannot say whose work a file is. When the whole folder passes, the
+fingerprint of each file goes into CLEARED, and check_public.py lets exactly those files be committed.
+
+Usage: check_export.py ARTIFACTS_DIR TASK_ID TASK_FOLDER [CLEARED]
 """
 
 import hashlib
@@ -77,7 +80,16 @@ def own_work(n: dict[str, int]) -> bool:
                 and n["copied_lines"] <= COPIED_LINES)
 
 
+def clear(folder: pathlib.Path, cleared: pathlib.Path) -> None:
+    """Adds the fingerprint of every file in a folder that passed."""
+    have = set(cleared.read_text().split()) if cleared.is_file() else set()
+    have |= {hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.rglob("*") if p.is_file() and not p.is_symlink()}
+    cleared.write_text("\n".join(sorted(have)) + "\n")
+
+
 if __name__ == "__main__":
     found = look(pathlib.Path(sys.argv[1]) / sys.argv[2], pathlib.Path(sys.argv[3]))
+    if len(sys.argv) > 4 and own_work(found):
+        clear(pathlib.Path(sys.argv[1]) / sys.argv[2], pathlib.Path(sys.argv[4]))
     print("EXPORT " + json.dumps({**found, "own_work": int(own_work(found))}))
     sys.exit(not own_work(found))
